@@ -43,3 +43,7 @@ class LLMGenerationError(LitWorkflowError):
 
 class ConfigError(LitWorkflowError):
     """設定檔或環境設定錯誤"""
+
+
+class ZoteroError(LitWorkflowError):
+    """Zotero 連線、查詢或寫入失敗"""

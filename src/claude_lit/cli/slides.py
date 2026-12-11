@@ -45,6 +45,7 @@ _STAGE_ICONS = {
     'prompt': '📋',
     'llm': '🤖',
     'write': '💾',
+    'zotero': '🗒️',
 }
 
 
@@ -129,6 +130,10 @@ def main():
     parser.add_argument('topic', nargs='?', help='簡報主題')
     parser.add_argument('--pdf', type=str, help='PDF文件路徑（可選）')
     parser.add_argument('--url', type=str, help='論文或網頁 URL（arXiv、DOI、出版商頁面或部落格）')
+    parser.add_argument('--zotero', type=str, metavar='ITEM',
+                        help='Zotero 書目（item key、zotero://select 連結或 citekey）；PDF 直接從 Zotero 取得')
+    parser.add_argument('--zotero-note', action='store_true',
+                        help='把簡報摘要存成該書目的 Zotero 子筆記（需 --zotero）')
     parser.add_argument('--analyze-first', action='store_true',
                        help='先分析PDF並加入知識庫，再從結構化內容生成投影片')
     parser.add_argument('--from-kb', type=int, metavar='PAPER_ID',
@@ -164,6 +169,8 @@ def main():
     parser.add_argument('--usage-report', action='store_true', help='生成使用報告（每日和週報）')
 
     args = parser.parse_args()
+    if args.zotero_note and not args.zotero:
+        parser.error('--zotero-note 需要搭配 --zotero')
     logger.info(f"Started slides generation. Topic: {args.topic}, PDF: {args.pdf}, KB: {args.from_kb}")
 
     if args.list_options:
@@ -171,9 +178,9 @@ def main():
         return 0
 
     # 參數邏輯檢查（訊息與 exit code 與舊版一致）
-    if not args.topic and not args.from_kb and not args.pdf and not args.url:
+    if not args.topic and not args.from_kb and not args.pdf and not args.url and not args.zotero:
         parser.print_help()
-        print("\n❌ 錯誤：請提供簡報主題、--from-kb、--pdf 或 --url")
+        print("\n❌ 錯誤：請提供簡報主題、--from-kb、--pdf、--url 或 --zotero")
         print("💡 提示：使用 --list-options 查看所有可用選項")
         return 1
 
@@ -183,6 +190,10 @@ def main():
 
     if args.pdf and args.url:
         print("\n❌ 錯誤：--pdf 和 --url 不能同時使用")
+        return 1
+
+    if args.zotero and (args.pdf or args.url or args.from_kb or args.analyze_first):
+        print("\n❌ 錯誤：--zotero 不能與 --pdf / --url / --from-kb / --analyze-first 同時使用")
         return 1
 
     if args.analyze_first and not args.pdf:
@@ -198,6 +209,8 @@ def main():
         topic_display = "（從知識庫論文標題）"
     elif args.pdf:
         topic_display = f"（從 PDF 推斷：{Path(args.pdf).stem}）"
+    elif args.zotero:
+        topic_display = f"（從 Zotero 書目：{args.zotero}）"
     else:
         topic_display = "（未指定）"
     print(f"\n主題：{topic_display}")
@@ -242,6 +255,8 @@ def main():
             pdf=pdf_arg,
             url=args.url,
             from_kb=args.from_kb,
+            zotero_item=args.zotero,
+            zotero_note=args.zotero_note,
             content=content,
             style=args.style,
             detail=args.detail,
@@ -278,6 +293,8 @@ def main():
         print(f"🌐 語言模式：{result.language}")
         print(f"📄 輸出格式：{result.output_format}")
         print(f"🤖 使用LLM：{result.provider_used}")
+        if result.zotero_note_key:
+            print(f"🗒️  Zotero 筆記：{result.zotero_note_key}（掛在書目 {result.zotero_item_key} 下）")
 
         for warning in result.warnings:
             print(f"⚠️  {warning}")

@@ -13,6 +13,13 @@
 > 知識管理（analyze / kb / embeddings / 概念網絡）交由筆記 App 接管、已歸檔停用。
 > 這段期間的詳細變更以 git 歷史與 `openspec/`（specs 為行為真相來源）為準，未逐條回填本檔。
 
+### 新增：Zotero 閱讀流程（openspec change `add-zotero-reading-flow`）
+- `slides --zotero ITEM --zotero-note`：PDF 取自本機 Zotero，簡報摘要存成該書目的 Zotero 子筆記
+- `zotero-lit highlights`：畫線候選提示，候選段落逐字比對 PDF（沿用 grounding checker），標 PDF 頁序
+- `zotero-lit cards`：Zotero reader 畫線＋筆記 → Markdown 卡片（逐字引文、頁碼、回跳連結），citekey 取自 Zotero／Better BibTeX
+- `zotero-lit auth`：Zotero 10+ local API 寫入金鑰
+- MCP 新增 `zotero_highlight_guide`、`zotero_annotation_cards`；`generate_slides` 新增 `zotero_item`、`zotero_note`
+
 ### 近期（文檔收斂）
 - 公開文檔收斂至雙語 README（`README.md` / `README.en.md`）+ `openspec/`
 - `docs/`、`examples/` 收斂至現役工具，停用功能文檔與範例移出 repo

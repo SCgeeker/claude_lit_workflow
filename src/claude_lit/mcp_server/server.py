@@ -22,17 +22,23 @@ from claude_lit.api import check_providers as api_check_providers
 from claude_lit.api import list_options as api_list_options
 from claude_lit.api.errors import LitWorkflowError
 from claude_lit.api.models import (
+    HighlightGuideRequest,
+    HighlightGuideResult,
     OptionCatalog,
     ProviderReport,
     SlideRequest,
     SlideResult,
     ZettelRequest,
     ZettelResult,
+    ZoteroCardsRequest,
+    ZoteroCardsResult,
 )
 from claude_lit.api.progress import ProgressEvent
 from claude_lit.api.prompts import render_slides_prompt, render_zettel_prompt
 from claude_lit.api.slides import generate_slides as api_generate_slides
 from claude_lit.api.zettel import generate_zettel as api_generate_zettel
+from claude_lit.api.zotero import generate_highlight_guide as api_generate_highlight_guide
+from claude_lit.api.zotero import generate_zotero_cards as api_generate_zotero_cards
 from claude_lit.utils.config_loader import load_env_file
 
 logger = logging.getLogger("claude_lit_workflow.mcp_server")
@@ -105,6 +111,8 @@ async def generate_slides(
     topic: Optional[str] = None,
     pdf: Optional[str] = None,
     url: Optional[str] = None,
+    zotero_item: Optional[str] = None,
+    zotero_note: bool = False,
     style: str = "modern_academic",
     detail: str = "standard",
     language: str = "chinese",
@@ -116,9 +124,11 @@ async def generate_slides(
     custom_requirements: Optional[str] = None,
     ctx: Context = None,
 ) -> SlideResult:
-    """從主題、PDF 或 URL 生成學術投影片。
+    """從主題、PDF、URL 或 Zotero 書目生成學術投影片。
 
-    來源三選一（至少提供 topic、pdf 或 url 其中一項；pdf 與 url 互斥）。
+    至少提供 topic、pdf、url 或 zotero_item 其中一項；pdf、url、zotero_item 互斥。
+    zotero_item 為 item key、zotero://select 連結或 citekey，PDF 直接從本機 Zotero 取得；
+    zotero_note=True 時把簡報摘要存成該書目的 Zotero 子筆記。
     style 七選一（見 list_options）；output_format：markdown / pptx / both。
     回傳輸出檔案的絕對路徑清單與 metadata；檔案內容可用 read_output 讀取。
     """
@@ -126,6 +136,8 @@ async def generate_slides(
         topic=topic,
         pdf=pdf,
         url=url,
+        zotero_item=zotero_item,
+        zotero_note=zotero_note,
         style=style,
         detail=detail,
         language=language,
@@ -180,6 +192,64 @@ async def generate_zettel(
         model=model,
     )
     return await _run_generation(api_generate_zettel, request, ctx)
+
+
+@mcp.tool()
+async def zotero_highlight_guide(
+    zotero_item: Optional[str] = None,
+    pdf: Optional[str] = None,
+    zotero_note: bool = False,
+    max_candidates: int = 20,
+    language: str = "chinese",
+    output_path: Optional[str] = None,
+    custom_requirements: Optional[str] = None,
+    provider: str = "auto",
+    model: Optional[str] = None,
+    ctx: Context = None,
+) -> HighlightGuideResult:
+    """列出值得在 Zotero reader 畫線的原文段落（畫線候選提示）。
+
+    zotero_item 與 pdf 擇一。每段候選都會逐字比對 PDF，定位不到即丟棄，並標上頁碼。
+    zotero_note=True 時存成該書目的 Zotero 子筆記，閱讀時可在 reader 側欄對照。
+    """
+    request = HighlightGuideRequest(
+        zotero_item=zotero_item,
+        pdf=pdf,
+        zotero_note=zotero_note,
+        max_candidates=max_candidates,
+        language=language,
+        output_path=output_path,
+        custom_requirements=custom_requirements,
+        provider=provider,
+        model=model,
+    )
+    return await _run_generation(api_generate_highlight_guide, request, ctx)
+
+
+@mcp.tool()
+async def zotero_annotation_cards(
+    zotero_item: str,
+    output_dir: Optional[str] = None,
+    cite_key: Optional[str] = None,
+    annotation_types: Optional[list[str]] = None,
+    colors: Optional[list[str]] = None,
+    color_labels: Optional[dict[str, str]] = None,
+    force: bool = False,
+    ctx: Context = None,
+) -> ZoteroCardsResult:
+    """把 Zotero reader 的畫線與筆記轉成 Markdown 卡片（每條標注一張，不經 LLM 改寫原文）。
+
+    卡片含逐字引文、頁碼、回跳 Zotero reader 的連結與使用者筆記；citekey 自動取自
+    Zotero / Better BibTeX。已存在的卡片預設保留（force=True 才覆寫）。
+    """
+    kwargs = dict(
+        zotero_item=zotero_item, output_dir=output_dir, cite_key=cite_key,
+        colors=colors, color_labels=color_labels or {}, force=force,
+    )
+    if annotation_types:
+        kwargs["annotation_types"] = annotation_types
+    request = ZoteroCardsRequest(**kwargs)
+    return await _run_generation(api_generate_zotero_cards, request, ctx)
 
 
 @mcp.tool()
@@ -271,6 +341,8 @@ def slides_prompt(
     topic: Optional[str] = None,
     pdf_path: Optional[str] = None,
     url: Optional[str] = None,
+    zotero_item: Optional[str] = None,
+    zotero_note: bool = False,
     style: str = "modern_academic",
     detail: str = "standard",
     language: str = "chinese",
@@ -281,6 +353,8 @@ def slides_prompt(
         topic=topic,
         pdf=pdf_path,
         url=url,
+        zotero_item=zotero_item,
+        zotero_note=zotero_note,
         style=style,
         detail=detail,
         language=language,

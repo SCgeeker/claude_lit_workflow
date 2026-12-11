@@ -32,7 +32,8 @@ src/
 
 ### integrations/
 - `bibtex_parser.py` - BibTeX 解析
-- `zotero_scanner.py` - Zotero 整合
+- `zotero_scanner.py` - Zotero 整合（舊：掃描 PDF 目錄 + bib 比對）
+- `zotero_client.py` - Zotero Local API 客戶端（書目、標注、子筆記寫入、citekey）✅
 - `ris_parser.py` - RIS 解析 ✅
 - `doi_resolver.py` - DOI/CrossRef 查詢 ✅
 

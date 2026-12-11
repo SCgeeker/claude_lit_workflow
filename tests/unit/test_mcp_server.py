@@ -58,6 +58,8 @@ class TestToolDiscovery:
                 "check_setup",
                 "list_options",
                 "read_output",
+                "zotero_highlight_guide",
+                "zotero_annotation_cards",
             }
             schema = next(t for t in result.tools if t.name == "generate_slides").inputSchema
             props = schema["properties"]

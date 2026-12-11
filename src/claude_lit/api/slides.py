@@ -59,6 +59,7 @@ def generate_slides(
     progress: Optional[ProgressCallback] = None,
     api_key: Optional[str] = None,
     ollama_url: Optional[str] = None,
+    zotero_client=None,
 ) -> SlideResult:
     """生成投影片。
 
@@ -67,6 +68,7 @@ def generate_slides(
         progress: 進度 callback（可選）
         api_key: 覆寫 API 金鑰（CLI --api-key 用；不入 request model 以免經 MCP 曝露）
         ollama_url: 覆寫 Ollama URL
+        zotero_client: 可注入的 ZoteroClient（測試用；預設依 env 建立）
 
     Raises:
         SourceNotFoundError / ExtractionError / ProviderUnavailableError / LLMGenerationError
@@ -83,12 +85,23 @@ def generate_slides(
         maker_kwargs["ollama_url"] = ollama_url
     maker = SlideMaker(**maker_kwargs)
 
-    # 1. 來源解析
-    if request.pdf or request.url or request.from_kb:
+    # 1. 來源解析（Zotero 書目 → 本機 PDF 路徑）
+    zsrc = None
+    pdf = request.pdf
+    if request.zotero_item:
+        from claude_lit.integrations.zotero_client import ZoteroClient
+
+        from .zotero import resolve_zotero_source
+
+        emit(ProgressEvent(stage="extract", message="正在從 Zotero 取得書目與 PDF..."))
+        zotero_client = zotero_client or ZoteroClient()
+        zsrc = resolve_zotero_source(request.zotero_item, zotero_client)
+        pdf = zsrc.pdf_path
+    if pdf or request.url or request.from_kb:
         emit(ProgressEvent(stage="extract", message="正在抽取內容來源..."))
     source = resolve_source(
-        topic=request.topic,
-        pdf=request.pdf,
+        topic=request.topic or (zsrc.title if zsrc else None),
+        pdf=pdf,
         url=request.url,
         from_kb=request.from_kb,
         content=request.content,
@@ -148,6 +161,16 @@ def generate_slides(
             maker.create_markdown(slides, f"{base_name}.md", title=topic, style=request.style.value)
         )
 
+    # 6. 簡報摘要 → Zotero 子筆記
+    note_key = None
+    if request.zotero_note and zsrc is not None:
+        from .zotero import save_slides_note
+
+        emit(ProgressEvent(stage="zotero", message="正在把簡報摘要存成 Zotero 筆記..."))
+        note_key = save_slides_note(
+            zotero_client, zsrc.item_key, topic, slides, provider=used_provider
+        )
+
     return SlideResult(
         output_files=[str(Path(f).resolve()) for f in output_files],
         topic=topic,
@@ -159,5 +182,7 @@ def generate_slides(
         provider_used=used_provider,
         model_used=request.model,
         preview=llm_output[:500],
+        zotero_item_key=zsrc.item_key if zsrc else None,
+        zotero_note_key=note_key,
         warnings=source.warnings,
     )

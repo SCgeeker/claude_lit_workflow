@@ -1,0 +1,621 @@
+# -*- coding: utf-8 -*-
+"""Zotero 整合 API：簡報摘要回寫、畫線候選提示、由實際畫線生成卡片
+
+三個功能對應「先在 Zotero reader 畫線，再轉成卡片」的閱讀流程：
+
+1. `save_slides_note`：把簡報摘要存成該書目的 Zotero 子筆記（generate_slides 呼叫）
+2. `generate_highlight_guide`：列出值得畫線的原文段落，逐字比對 PDF 後才輸出
+3. `generate_zotero_cards`：讀 Zotero 標注（畫線＋筆記）→ 每條一張 Markdown 卡片，
+   引文就是使用者畫的原文，不經 LLM
+
+呈現（print）不在此層；進度以 ProgressEvent 回報。
+"""
+
+import html
+import logging
+import re
+from bisect import bisect_right
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import yaml
+from jinja2 import Template
+
+from claude_lit.checkers.grounding_checker import ground_card
+from claude_lit.integrations.zotero_client import (
+    ZoteroClient,
+    ZoteroClientError,
+    open_pdf_link,
+)
+from claude_lit.resource_loader import resolve_resource
+
+from .errors import ExtractionError, LLMGenerationError, ProviderUnavailableError, ZoteroError
+from .models import (
+    HighlightCandidate,
+    HighlightGuideRequest,
+    HighlightGuideResult,
+    ZoteroCardsRequest,
+    ZoteroCardsResult,
+)
+from .progress import ProgressCallback, ProgressEvent
+
+logger = logging.getLogger("claude_lit_workflow.api.zotero")
+
+SUMMARY_TAG = "claude-lit/summary"
+HIGHLIGHT_GUIDE_TAG = "claude-lit/highlight-guide"
+_GUIDE_MAX_CHARS = 50000
+_ILLEGAL_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+# Zotero reader 預設標注色盤
+ZOTERO_COLORS = {
+    "#ffd400": "yellow",
+    "#ff6666": "red",
+    "#5fb236": "green",
+    "#2ea8e5": "blue",
+    "#a28ae5": "purple",
+    "#e56eee": "magenta",
+    "#f19837": "orange",
+    "#aaaaaa": "gray",
+}
+
+
+def color_name(hex_color: Optional[str]) -> str:
+    c = (hex_color or "").lower()
+    return ZOTERO_COLORS.get(c, c.lstrip("#") or "none")
+
+
+def _safe_filename(name: str, max_len: int = 80) -> str:
+    cleaned = _ILLEGAL_FILENAME_CHARS.sub("_", name).strip(". ")
+    return cleaned[:max_len] or "untitled"
+
+
+# ── Zotero 來源解析 ───────────────────────────────────────────────────────────
+
+
+@dataclass
+class ZoteroSource:
+    item: Dict[str, Any]
+    item_key: str
+    title: str
+    cite_key: Optional[str]
+    attachments: List[Dict[str, Any]]
+    pdf_path: Optional[Path] = None
+
+
+def _zotero_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except ZoteroClientError as e:
+        raise ZoteroError(str(e), hint=e.hint) from e
+
+
+def resolve_zotero_source(
+    ref: str, client: ZoteroClient, *, need_pdf_path: bool = True
+) -> ZoteroSource:
+    """item key / select 連結 / citekey → 書目、PDF 附件、本機 PDF 路徑、citekey。"""
+    item = _zotero_call(client.resolve_item, ref)
+    key = item["key"]
+    attachments = _zotero_call(client.pdf_attachments, key)
+    src = ZoteroSource(
+        item=item,
+        item_key=key,
+        title=item.get("title") or key,
+        cite_key=_zotero_call(client.citekey, item),
+        attachments=attachments,
+    )
+    if need_pdf_path:
+        if not attachments:
+            raise ZoteroError(
+                f"「{src.title}」沒有 PDF 附件", hint="請先在 Zotero 為此書目加入 PDF"
+            )
+        for att in attachments:
+            path = _zotero_call(client.attachment_path, att)
+            if path:
+                src.pdf_path = path
+                break
+        if src.pdf_path is None:
+            raise ZoteroError(
+                f"找不到「{src.title}」的 PDF 檔案位置",
+                hint="在 .env 設定 ZOTERO_DATA_DIR（Zotero 資料目錄，內含 storage/），或確認檔案已下載到本機",
+            )
+    return src
+
+
+# ── 1a：簡報摘要 → Zotero 子筆記 ───────────────────────────────────────────────
+
+_BULLET_PAT = re.compile(r"^\s*(?:[•\-\*·]|\d+[.)])\s+")
+_BOLD_PAT = re.compile(r"\*\*(.+?)\*\*")
+
+
+def _inline(text: str) -> str:
+    return _BOLD_PAT.sub(r"<strong>\1</strong>", html.escape(text.strip()))
+
+
+def slides_to_note_html(title: str, slides: List[Dict[str, str]], *, provider: str = "") -> str:
+    """把 parse_slides 的結果轉成 Zotero 筆記 HTML（標題頁略過，每張投影片一節）。"""
+    stamp = datetime.now().strftime("%Y-%m-%d")
+    parts = [
+        f"<h1>簡報摘要：{html.escape(title)}</h1>",
+        f"<p><em>claude-lit 生成 · {stamp}{' · ' + html.escape(provider) if provider else ''}"
+        f"（AI 產出，請對照原文）</em></p>",
+    ]
+    for s in slides:
+        if s.get("type") == "title":
+            continue
+        heading = re.sub(r"^投影片\s*\d+\s*", "", s.get("title", "")).strip() or s.get("title", "")
+        body = s.get("content", "")
+        lines = [ln for ln in body.splitlines() if ln.strip()]
+        sub_title = None
+        if lines and re.match(r"^\s*標題[：:]", lines[0]):
+            sub_title = re.sub(r"^\s*標題[：:]\s*", "", lines.pop(0))
+        lines = [ln for ln in lines if not re.match(r"^\s*內容[：:]\s*$", ln)]
+        parts.append(f"<h2>{_inline(sub_title or heading)}</h2>")
+        bullets = [_BULLET_PAT.sub("", ln) for ln in lines if _BULLET_PAT.match(ln)]
+        others = [ln for ln in lines if not _BULLET_PAT.match(ln)]
+        for ln in others:
+            parts.append(f"<p>{_inline(ln)}</p>")
+        if bullets:
+            parts.append("<ul>" + "".join(f"<li>{_inline(b)}</li>" for b in bullets) + "</ul>")
+    return "\n".join(parts)
+
+
+def save_slides_note(
+    client: ZoteroClient, item_key: str, title: str, slides: List[Dict[str, str]],
+    *, provider: str = "",
+) -> str:
+    note_html = slides_to_note_html(title, slides, provider=provider)
+    return _zotero_call(client.create_child_note, item_key, note_html, [SUMMARY_TAG])
+
+
+# ── 1b：畫線候選提示 ──────────────────────────────────────────────────────────
+
+
+def extract_pages(pdf_path: Path) -> Tuple[str, List[int]]:
+    """逐頁抽取 PDF 文字，回傳 (全文, 各頁起始字元位置)；頁碼 = 索引 + 1。"""
+    import pdfplumber
+
+    texts: List[str] = []
+    starts: List[int] = []
+    pos = 0
+    try:
+        with pdfplumber.open(str(pdf_path)) as pdf:
+            for page in pdf.pages:
+                t = page.extract_text() or ""
+                starts.append(pos)
+                texts.append(t)
+                pos += len(t) + 2  # "\n\n" 分隔
+    except Exception as e:
+        raise ExtractionError(f"PDF 抽取失敗：{e}", hint="請確認 PDF 未加密且非純掃描影像") from e
+    return "\n\n".join(texts), starts
+
+
+def page_of(offset: int, page_starts: List[int]) -> Optional[int]:
+    if not page_starts:
+        return None
+    return bisect_right(page_starts, offset)  # 1-based
+
+
+_CAND_SPLIT = re.compile(r"===\s*(?:候選|CANDIDATE)\s*===", re.IGNORECASE)
+_FIELD_PATS = {
+    "quote": re.compile(r"^\s*(?:原文|Quote)\s*[：:]\s*(.*)$", re.IGNORECASE),
+    "category": re.compile(r"^\s*(?:類型|Type|Category)\s*[：:]\s*(.*)$", re.IGNORECASE),
+    "reason": re.compile(r"^\s*(?:理由|Reason)\s*[：:]\s*(.*)$", re.IGNORECASE),
+}
+
+
+def parse_highlight_candidates(llm_output: str) -> List[Dict[str, str]]:
+    """解析 ===候選=== 區塊；欄位可跨行（續行併入上一欄）。"""
+    out = []
+    for block in _CAND_SPLIT.split(llm_output)[1:]:
+        fields: Dict[str, str] = {}
+        current = None
+        for line in block.splitlines():
+            matched = False
+            for name, pat in _FIELD_PATS.items():
+                m = pat.match(line)
+                if m:
+                    current = name
+                    fields[name] = m.group(1).strip()
+                    matched = True
+                    break
+            if not matched and current and line.strip():
+                fields[current] = (fields[current] + " " + line.strip()).strip()
+        quote = fields.get("quote", "").strip().strip("「」\"“”")
+        if quote:
+            out.append({
+                "quote": quote,
+                "category": fields.get("category", "").strip().strip("[]"),
+                "reason": fields.get("reason", "").strip(),
+            })
+    return out
+
+
+def ground_candidates(
+    raw: List[Dict[str, str]], full_text: str, page_starts: List[int]
+) -> Tuple[List[HighlightCandidate], int, int]:
+    """逐字比對候選段落：定位到者以原文 span 取代並標頁碼；定位不到者丟棄。
+
+    回傳 (保留候選（依原文順序）, 丟棄數, 中文無法驗證數)。
+    """
+    kept: List[Tuple[int, HighlightCandidate]] = []
+    seen = set()
+    erased = flagged = 0
+    for c in raw:
+        g = ground_card(c["quote"], full_text)
+        if g.disposition == "erase":
+            erased += 1
+            continue
+        if g.disposition == "quarantine":
+            # CJK 抽取常失敗：保留但不標頁碼，提示人工確認
+            flagged += 1
+            quote, offset, page = c["quote"], 10**9, None
+        else:
+            quote = re.sub(r"\s+", " ", g.matched_span or c["quote"]).strip()
+            offset = g.char_offset[0] if g.char_offset else 10**9
+            page = page_of(offset, page_starts) if g.char_offset else None
+        if quote in seen:
+            continue
+        seen.add(quote)
+        kept.append((offset, HighlightCandidate(
+            quote=quote, page=page, category=c.get("category", ""),
+            reason=c.get("reason", ""), verdict=g.verdict,
+        )))
+    kept.sort(key=lambda t: t[0])
+    return [c for _, c in kept], erased, flagged
+
+
+def highlight_guide_markdown(title: str, cands: List[HighlightCandidate]) -> str:
+    lines = [
+        f"# 畫線候選：{title}",
+        "",
+        f"> claude-lit 生成 · {datetime.now():%Y-%m-%d}。每段都已逐字比對 PDF；"
+        "閱讀時參考，畫不畫由你決定。頁碼為 PDF 檔案頁序，可能與期刊頁碼不同。",
+    ]
+    current_page = object()
+    for c in cands:
+        if c.page != current_page:
+            current_page = c.page
+            lines += ["", f"## PDF 第 {c.page} 頁" if c.page else "## 頁碼未定（中文抽取無法驗證，請人工確認）", ""]
+        tag = f"**[{c.category}]** " if c.category else ""
+        reason = f" — {c.reason}" if c.reason else ""
+        lines.append(f"- {tag}“{c.quote}”{reason}")
+    return "\n".join(lines).strip() + "\n"
+
+
+def highlight_guide_html(
+    title: str, cands: List[HighlightCandidate], attachment_key: Optional[str]
+) -> str:
+    parts = [
+        f"<h1>畫線候選：{html.escape(title)}</h1>",
+        f"<p><em>claude-lit 生成 · {datetime.now():%Y-%m-%d}。每段都已逐字比對 PDF；"
+        "閱讀時參考，畫不畫由你決定。</em></p>",
+        "<ul>",
+    ]
+    for c in cands:
+        page = ""
+        if c.page:
+            page = f"PDF 第 {c.page} 頁"
+            if attachment_key:
+                page = f'<a href="{open_pdf_link(attachment_key, str(c.page))}">{page}</a>'
+            page += " · "
+        cat = f"<strong>[{html.escape(c.category)}]</strong> " if c.category else ""
+        reason = f"<br/><em>{html.escape(c.reason)}</em>" if c.reason else ""
+        parts.append(f"<li>{page}{cat}“{html.escape(c.quote)}”{reason}</li>")
+    parts.append("</ul>")
+    return "\n".join(parts)
+
+
+def render_highlight_prompt(
+    request: HighlightGuideRequest, content: str, title: str
+) -> str:
+    tpl_path = resolve_resource("templates/prompts/highlight_guide_template.jinja2")
+    template = Template(tpl_path.read_text(encoding="utf-8"))
+    return template.render(
+        content=content[:_GUIDE_MAX_CHARS],
+        title=title,
+        max_candidates=request.max_candidates,
+        language=request.language.value,
+        custom_requirements=request.custom_requirements,
+    )
+
+
+def generate_highlight_guide(
+    request: HighlightGuideRequest,
+    *,
+    progress: Optional[ProgressCallback] = None,
+    client: Optional[ZoteroClient] = None,
+    llm=None,
+) -> HighlightGuideResult:
+    """生成畫線候選提示。
+
+    Args:
+        llm: 可注入的 LLM 物件（需有 call_llm(prompt, model=, max_tokens=, task_type=)），測試用；
+             預設為依 request.provider 建立的 SlideMaker。
+    """
+    emit = progress or (lambda _e: None)
+    warnings: List[str] = []
+    src: Optional[ZoteroSource] = None
+
+    emit(ProgressEvent(stage="extract", message="正在抽取 PDF 全文..."))
+    if request.zotero_item:
+        client = client or ZoteroClient()
+        src = resolve_zotero_source(request.zotero_item, client)
+        pdf_path, title = src.pdf_path, src.title
+    else:
+        pdf_path = Path(request.pdf)
+        if not pdf_path.exists():
+            from .errors import SourceNotFoundError
+            raise SourceNotFoundError(f"找不到 PDF 檔案：{pdf_path}", hint="請確認檔案路徑是否正確")
+        title = pdf_path.stem
+    full_text, page_starts = extract_pages(pdf_path)
+    if len(full_text.strip()) < 200:
+        raise ExtractionError("PDF 幾乎沒有可抽取的文字", hint="可能是掃描檔，請先在 Zotero 做 OCR")
+    if len(full_text) > _GUIDE_MAX_CHARS:
+        warnings.append(f"全文超過 {_GUIDE_MAX_CHARS} 字元，只就前段挑選候選")
+
+    emit(ProgressEvent(stage="prompt", message="正在渲染提示詞..."))
+    prompt = render_highlight_prompt(request, full_text, title)
+
+    emit(ProgressEvent(stage="llm", message="正在挑選值得畫線的段落..."))
+    if llm is None:
+        from claude_lit.generators import SlideMaker
+        llm = SlideMaker(llm_provider=request.provider, selection_strategy=request.selection_strategy)
+    try:
+        llm_output, used_provider = llm.call_llm(
+            prompt, model=request.model, max_tokens=8192, task_type="slides"
+        )
+    except RuntimeError as e:
+        raise ProviderUnavailableError(
+            f"LLM 呼叫失敗：{e}", hint="執行 uv run setup 檢查 LLM 供應商設定"
+        ) from e
+
+    emit(ProgressEvent(stage="parse", message="正在解析候選段落..."))
+    raw = parse_highlight_candidates(llm_output)
+    if not raw:
+        logger.info("LLM 原始輸出（前 800 字元）：%s", llm_output[:800])
+        raise LLMGenerationError("無法解析候選段落（輸出不含 ===候選=== 區塊）", hint="請更換模型後重試")
+
+    emit(ProgressEvent(stage="ground", message="正在逐字比對原文..."))
+    cands, erased, flagged = ground_candidates(raw, full_text, page_starts)
+    emit(ProgressEvent(
+        stage="ground",
+        message=f"{len(cands)}/{len(raw)} 段定位到原文，丟棄 {erased}",
+        current=len(cands), total=len(raw),
+    ))
+    if flagged:
+        warnings.append(f"{flagged} 段中文原文無法逐字驗證（多為 PDF 抽取問題），已標為頁碼未定")
+    if not cands:
+        raise LLMGenerationError(
+            "所有候選段落都無法在原文中定位", hint="模型可能改寫了原文；請換較強的模型重試"
+        )
+
+    emit(ProgressEvent(stage="write", message="正在寫入畫線提示..."))
+    if request.output_path:
+        out_path = Path(request.output_path)
+    else:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        name = src.cite_key if src and src.cite_key else _safe_filename(title)
+        out_path = Path("output") / "highlights" / f"{_safe_filename(name)}_{stamp}.md"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(highlight_guide_markdown(title, cands), encoding="utf-8")
+
+    note_key = None
+    if request.zotero_note and src is not None:
+        emit(ProgressEvent(stage="zotero", message="正在存成 Zotero 筆記..."))
+        att_key = src.attachments[0]["key"] if src.attachments else None
+        note_key = _zotero_call(
+            client.create_child_note, src.item_key,
+            highlight_guide_html(title, cands, att_key), [HIGHLIGHT_GUIDE_TAG],
+        )
+
+    return HighlightGuideResult(
+        output_file=str(out_path.resolve()),
+        topic=title,
+        candidates=cands,
+        erased=erased,
+        provider_used=used_provider,
+        zotero_item_key=src.item_key if src else None,
+        zotero_note_key=note_key,
+        warnings=warnings,
+    )
+
+
+# ── 1c：Zotero 畫線 → Markdown 卡片 ───────────────────────────────────────────
+
+_CJK = re.compile(r"[㐀-鿿豈-﫿]")
+
+
+def _short_label(text: str, max_words: int = 12, max_cjk: int = 28) -> str:
+    """取第一行作為卡片標籤：中文取前 max_cjk 字，西文取前 max_words 字。"""
+    first = (text or "").strip().splitlines()[0] if (text or "").strip() else ""
+    first = re.sub(r"\s+", " ", first).strip()
+    if _CJK.search(first):
+        return first if len(first) <= max_cjk else first[:max_cjk] + "…"
+    words = first.split(" ")
+    return first if len(words) <= max_words else " ".join(words[:max_words]) + "…"
+
+
+def _strip_html(text: str) -> str:
+    text = re.sub(r"<br\s*/?>|</p>", "\n", text or "", flags=re.IGNORECASE)
+    return html.unescape(re.sub(r"<[^>]+>", "", text)).strip()
+
+
+def _frontmatter(data: Dict[str, Any]) -> str:
+    return yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=1000)
+
+
+def _authors(item: Dict[str, Any]) -> str:
+    names = []
+    for c in item.get("creators") or []:
+        if c.get("creatorType", "author") != "author":
+            continue
+        names.append(c.get("name") or " ".join(x for x in (c.get("firstName"), c.get("lastName")) if x))
+    return ", ".join(n for n in names if n)
+
+
+def _year(item: Dict[str, Any]) -> Optional[str]:
+    m = re.search(r"(\d{4})", item.get("date") or "")
+    return m.group(1) if m else None
+
+
+def _color_selected(ann: Dict[str, Any], colors: Optional[List[str]]) -> bool:
+    if not colors:
+        return True
+    wanted = {c.lower().lstrip("#") for c in colors}
+    hex_c = (ann.get("annotationColor") or "").lower()
+    return hex_c.lstrip("#") in wanted or color_name(hex_c) in wanted
+
+
+def _load_template(relpath: str) -> Template:
+    text = resolve_resource(relpath).read_text(encoding="utf-8")
+    return Template(text, trim_blocks=True, lstrip_blocks=True)
+
+
+def generate_zotero_cards(
+    request: ZoteroCardsRequest,
+    *,
+    progress: Optional[ProgressCallback] = None,
+    client: Optional[ZoteroClient] = None,
+) -> ZoteroCardsResult:
+    """把 Zotero reader 的畫線與筆記轉成 Markdown 卡片。
+
+    - 一條標注一張卡；引文 = 使用者畫的原文（annotationText），筆記 = annotationComment
+    - 檔名 `{citekey}-{annotationKey}.md`，重跑時同一標注對應同一檔案；
+      已存在的卡片預設保留（人可能已編輯），`force=True` 才覆寫
+    - 索引檔 `{citekey}-index.md` 每次重建
+    """
+    emit = progress or (lambda _e: None)
+    client = client or ZoteroClient()
+    warnings: List[str] = []
+
+    emit(ProgressEvent(stage="extract", message="正在讀取 Zotero 書目與標注..."))
+    src = resolve_zotero_source(request.zotero_item, client, need_pdf_path=False)
+    cite_key = (request.cite_key or src.cite_key or src.item_key).strip()
+    if not request.cite_key and not src.cite_key:
+        warnings.append("無法取得 citekey，暫以 Zotero item key 命名")
+    if not src.attachments:
+        raise ZoteroError(f"「{src.title}」沒有 PDF 附件", hint="請先在 Zotero 為此書目加入 PDF")
+
+    wanted_types = {t.lower() for t in request.annotation_types}
+    anns: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    for att in src.attachments:
+        for ann in _zotero_call(client.annotations, att["key"]):
+            if (ann.get("annotationType") or "").lower() not in wanted_types:
+                continue
+            if not _color_selected(ann, request.colors):
+                continue
+            text = (ann.get("annotationText") or "").strip()
+            comment = (ann.get("annotationComment") or "").strip()
+            if not text and not comment:
+                continue
+            anns.append((att, ann))
+    if not anns:
+        raise ZoteroError(
+            f"「{src.title}」沒有符合條件的畫線或筆記",
+            hint="請先在 Zotero reader 畫線；或放寬 annotation_types / colors 條件",
+        )
+
+    out_dir = Path(request.output_dir) if request.output_dir else Path("output") / "zotero_cards" / _safe_filename(cite_key)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    card_tpl = _load_template("templates/markdown/zotero_annotation_card.jinja2")
+    index_tpl = _load_template("templates/markdown/zotero_annotation_index.jinja2")
+    index_name = f"{_safe_filename(cite_key)}-index"
+    today = datetime.now().strftime("%Y-%m-%d")
+
+    emit(ProgressEvent(stage="write", message=f"正在寫入 {len(anns)} 張卡片...", total=len(anns)))
+    card_files: List[str] = []
+    index_entries = []
+    created = updated = skipped = 0
+    expected = set()
+    for i, (att, ann) in enumerate(anns, 1):
+        ann_key = ann["key"]
+        name = f"{_safe_filename(cite_key)}-{ann_key}"
+        expected.add(f"{name}.md")
+        path = out_dir / f"{name}.md"
+        text = (ann.get("annotationText") or "").strip()
+        comment = _strip_html(ann.get("annotationComment") or "")
+        page = (ann.get("annotationPageLabel") or "").strip() or None
+        color = color_name(ann.get("annotationColor"))
+        label = _short_label(comment) or _short_label(text) or ann_key
+
+        tags = ["lit-card", f"zotero/{color}"]
+        if color in request.color_labels:
+            tags.append(request.color_labels[color])
+        tags += [t.get("tag") for t in ann.get("tags") or [] if t.get("tag")]
+        fm = {
+            "title": label,
+            "aliases": [label],
+            "citekey": cite_key,
+            "zotero_item": src.item_key,
+            "zotero_annotation": ann_key,
+            "page": page,
+            "color": color,
+            "annotation_type": ann.get("annotationType"),
+            "tags": list(dict.fromkeys(tags)),
+            "created": today,
+        }
+        index_entries.append({"name": name, "label": label, "page": page})
+
+        if path.exists() and not request.force:
+            skipped += 1
+            card_files.append(str(path.resolve()))
+            continue
+        existed = path.exists()
+        path.write_text(card_tpl.render(
+            frontmatter=_frontmatter(fm),
+            quote=text,
+            comment=comment,
+            cite_key=cite_key,
+            page=page,
+            open_link=open_pdf_link(att["key"], page, ann_key),
+            index_name=index_name,
+        ).strip() + "\n", encoding="utf-8")
+        card_files.append(str(path.resolve()))
+        if existed:
+            updated += 1
+        else:
+            created += 1
+
+    prefix = f"{_safe_filename(cite_key)}-"
+    orphans = sorted(
+        str(p.resolve()) for p in out_dir.glob(f"{prefix}*.md")
+        if p.name not in expected and p.name != f"{index_name}.md"
+    )
+    if orphans:
+        warnings.append(f"{len(orphans)} 張卡片在 Zotero 已無對應標注（未刪除，請人工處理）")
+
+    index_path = out_dir / f"{index_name}.md"
+    index_fm = {
+        "title": src.title,
+        "citekey": cite_key,
+        "zotero_item": src.item_key,
+        "authors": _authors(src.item) or None,
+        "year": _year(src.item),
+        "tags": ["lit-index"],
+        "updated": today,
+    }
+    index_path.write_text(index_tpl.render(
+        frontmatter=_frontmatter(index_fm),
+        title=src.title,
+        authors=_authors(src.item),
+        year=_year(src.item),
+        cite_key=cite_key,
+        select_link=f"zotero://select/library/items/{src.item_key}",
+        cards=index_entries,
+    ).strip() + "\n", encoding="utf-8")
+
+    return ZoteroCardsResult(
+        output_dir=str(out_dir.resolve()),
+        index_file=str(index_path.resolve()),
+        card_files=card_files,
+        created=created,
+        updated=updated,
+        skipped=skipped,
+        cite_key=cite_key,
+        zotero_item_key=src.item_key,
+        title=src.title,
+        orphans=orphans,
+        warnings=warnings,
+    )

@@ -1,0 +1,15 @@
+---
+{{ frontmatter }}---
+
+# {{ title }}
+
+{% if authors %}- 作者：{{ authors }}
+{% endif %}{% if year %}- 年份：{{ year }}
+{% endif %}- citekey：`{{ cite_key }}`
+- Zotero：[開啟書目]({{ select_link }})
+
+## 卡片（{{ cards | length }}）
+
+{% for c in cards %}
+- [[{{ c.name }}|{{ c.label }}]]{% if c.page %} · p. {{ c.page }}{% endif %}{{ "\n" }}
+{%- endfor %}

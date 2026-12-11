@@ -1,0 +1,33 @@
+{# 畫線候選提示模板：取代「簡報」作為閱讀前導。輸出的每段原文都會被程式逐字比對 PDF，比對不到即丟棄。 #}
+以下是一篇學術論文的全文{% if title %}（{{ title }}）{% endif %}。讀者會在 Zotero reader 中精讀並親手畫線。
+請挑出最多 {{ max_candidates }} 段「值得畫線」的原文，作為閱讀時的參考提示。
+
+論文全文：
+<<<
+{{ content }}
+>>>
+
+挑選原則：
+1. 優先挑：核心主張（claim）、關鍵定義（definition）、研究問題或假設（hypothesis）、方法上的關鍵決定（method）、主要發現（finding）、作者自陳的限制（limitation）、與其他理論的對比或爭議（contrast）。
+2. 每段是**一到兩個完整句子**，能單獨成為一張原子卡片的引文。
+3. 分散在全文各節，不要集中在摘要；不要挑參考文獻、圖表標號或頁首頁尾。
+4. 「原文」欄**必須逐字照抄**上方全文，不可改寫、翻譯、摘要、刪節或加上「...」。程式會逐字比對，不符者會被丟棄。
+
+{% if language == "english" %}
+Write 理由 in English.
+{% elif language == "bilingual" %}
+理由用繁體中文撰寫，關鍵術語附英文。
+{% else %}
+理由用繁體中文撰寫。
+{% endif %}
+{% if custom_requirements %}
+額外要求：
+{{ custom_requirements }}
+{% endif %}
+
+請嚴格依下列格式輸出，每段一個區塊，不要輸出其他文字：
+
+===候選===
+原文：[逐字照抄的句子]
+類型：[claim / definition / hypothesis / method / finding / limitation / contrast 擇一]
+理由：[一句話說明為什麼值得畫線，以及它和論文主軸的關係]

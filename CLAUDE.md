@@ -11,6 +11,7 @@
 
 - **投影片生成** (`uv run slides`): PDF → Markdown 投影片（Obsidian Slides Extended 相容）
 - **原子卡片生成** (`uv run zettel`): PDF / slides → Zettelkasten 卡片
+- **Zotero 閱讀流程** (`uv run zotero-lit`、`slides --zotero`): 畫線候選提示、簡報摘要回寫 Zotero 筆記、Zotero 畫線 → 卡片
 - **設定助手** (`uv run setup`): 偵測 LLM 連線、給出設定建議
 - **使用嚮導** (`uv run guide`): 導出工具使用說明，或用指定 LLM 依需求回覆建議指令
 - **MCP server** (`uv run mcp-server`): 以 MCP 曝露工具給任何 LLM 平台（stdio + HTTP）
