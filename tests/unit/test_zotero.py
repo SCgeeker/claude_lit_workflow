@@ -10,7 +10,8 @@ from pathlib import Path
 import pytest
 
 import claude_lit.api.zotero as zmod
-from claude_lit.api.errors import LLMGenerationError, ZoteroError
+from claude_lit.api import pdf_layout
+from claude_lit.api.errors import ExtractionError, LLMGenerationError, ZoteroError
 from claude_lit.api.models import (
     HighlightGuideRequest,
     SlideRequest,
@@ -326,7 +327,7 @@ functional conceptual system.
 def fake_pages(monkeypatch):
     text = "\n\n".join(PAGES)
     starts = [0, len(PAGES[0]) + 2]
-    monkeypatch.setattr(zmod, "extract_pages", lambda p: (text, starts))
+    monkeypatch.setattr(zmod, "extract_pdf", lambda p: zmod.ExtractedPDF(text, starts, [], []))
 
 
 class TestHighlightGuide:
@@ -449,9 +450,10 @@ class TestSlidesNote:
 
 
 def _make_pdf(path: Path, lines_per_page):
-    """寫一份最小 PDF；lines_per_page 每頁為 [(x, y, text[, size[, font]]), ...]。
+    """寫一份最小 PDF；lines_per_page 每頁為 [(x, y, text[, size[, font[, rotate]]]), ...]。
 
     font：F1 Helvetica（預設）、F2 Helvetica-Bold、F3 Helvetica-Oblique；size 預設 9pt。
+    rotate=90：文字逆時針轉 90 度（側邊直排文字）。
     """
     objs = ["<< /Type /Catalog /Pages 2 0 R >>", None,
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
@@ -461,7 +463,8 @@ def _make_pdf(path: Path, lines_per_page):
     for lines in lines_per_page:
         ops = " ".join(
             f"BT /{ln[4] if len(ln) > 4 else 'F1'} {ln[3] if len(ln) > 3 else 9} Tf "
-            f"{ln[0]} {ln[1]} Td ({ln[2]}) Tj ET" for ln in lines
+            + (f"0 1 -1 0 {ln[0]} {ln[1]} Tm" if len(ln) > 5 and ln[5] == 90 else f"{ln[0]} {ln[1]} Td")
+            + f" ({ln[2]}) Tj ET" for ln in lines
         )
         objs.append(f"<< /Length {len(ops)} >>\nstream\n{ops}\nendstream")
         content = len(objs)
@@ -971,3 +974,382 @@ class TestSeparatorVariants:
             HighlightGuideRequest(pdf=pdf, output_path=tmp_path / "hl.md"), llm=FakeLLM(out)
         )
         assert any("缺少類型或理由" in w for w in res.warnings)
+
+
+# ── 版面感知抽取（openspec change layout-aware-extraction）────────────────────
+
+THIRD = ("Mental simulation supports the comprehension of sentences about physical events. "
+         "Readers construct situation models that preserve spatial relations among objects. ") * 3
+ABSTRACT = ("We report a series of experiments on how readers represent object orientation. "
+            "Across four studies the match advantage was reliable but smaller than expected. ") * 2
+
+
+def _flat(pdf):
+    text, page_map = zmod.extract_pages(pdf)
+    return " ".join(text.split()), text, page_map
+
+
+def _columns(texts, xs, top=740, step=12, width=48, offsets=None, size=9):
+    lines = []
+    for c, (t, x) in enumerate(zip(texts, xs)):
+        off = (offsets or [0] * len(xs))[c]
+        for i, ln in enumerate(_wrap_words(t, width)):
+            lines.append((x, top - off - i * step, ln, size))
+    return lines
+
+
+class TestLayoutAwareExtraction:
+    def test_misaligned_baselines_still_two_columns(self, tmp_path):
+        """左右欄各行高度錯開（舊規則因基線不對齊判成單欄，逐行交錯）。"""
+        left = [(50, 740 - i * 12, t) for i, t in enumerate(_wrap_words(LEFT))]
+        right = [(320, 734 - i * 13, t) for i, t in enumerate(_wrap_words(RIGHT))]
+        pdf = tmp_path / "misaligned.pdf"
+        _make_pdf(pdf, [left + right])
+        flat, _, _ = _flat(pdf)
+        assert "theories of knowledge were inherently perceptual. Philosophers assumed" in flat
+        assert "can implement a fully functional conceptual system. Perceptual symbols" in flat
+        assert flat.index("Prior to") < flat.index("A perceptual theory")
+
+    def test_full_width_abstract_above_two_columns(self, tmp_path):
+        lines = [(50, 760, "Orientation in Mental Simulation", 14, "F2")]
+        abstract = _wrap_words(ABSTRACT, 100)
+        lines += [(50, 730 - i * 12, t) for i, t in enumerate(abstract)]
+        lines += _columns([LEFT, RIGHT], [50, 320], top=730 - len(abstract) * 12 - 30)
+        pdf = tmp_path / "abstract.pdf"
+        _make_pdf(pdf, [lines])
+        flat, _, _ = _flat(pdf)
+        assert " ".join(ABSTRACT.split()) in flat
+        assert "theories of knowledge were inherently perceptual. Philosophers assumed" in flat
+        assert "can implement a fully functional conceptual system. Perceptual symbols" in flat
+        assert flat.index("We report") < flat.index("Prior to") < flat.index("A perceptual theory")
+
+    def test_three_columns(self, tmp_path):
+        lines = _columns([LEFT, RIGHT, THIRD], [40, 230, 420], width=30)
+        pdf = tmp_path / "three.pdf"
+        _make_pdf(pdf, [lines])
+        flat, _, _ = _flat(pdf)
+        for t in (LEFT, RIGHT, THIRD):
+            assert " ".join(t.split()) in flat
+        assert flat.index("Prior to") < flat.index("A perceptual theory") < flat.index("Mental simulation")
+
+    def test_mid_page_full_width_figure_columns_flow_around(self, tmp_path):
+        """頁中全寬圖說：兩欄正文繞過圖說，上下半欄的句子仍連續。"""
+        left, right = _wrap_words(LEFT), _wrap_words(RIGHT)
+        h = len(left) // 2
+        lines = []
+        for i, t in enumerate(left[:h]):
+            lines.append((50, 740 - i * 12, t))
+        for i, t in enumerate(right[:h]):
+            lines.append((320, 740 - i * 12, t))
+        cap = _wrap_words("Figure 1 shows the mean response times for each condition across all participants "
+                          "in the experiment with standard errors.", 100)
+        lines += [(50, 600 - i * 12, t) for i, t in enumerate(cap)]
+        for i, t in enumerate(left[h:]):
+            lines.append((50, 560 - i * 12, t))
+        for i, t in enumerate(right[h:]):
+            lines.append((320, 560 - i * 12, t))
+        pdf = tmp_path / "float.pdf"
+        _make_pdf(pdf, [lines])
+        flat, _, _ = _flat(pdf)
+        assert " ".join(LEFT.split()) in flat
+        assert " ".join(RIGHT.split()) in flat
+        assert "mean response times for each condition" in flat
+
+    def test_single_column_with_indented_list_and_side_by_side_figure(self, tmp_path):
+        body = _wrap_words(LEFT + RIGHT, 100)
+        lines, y = [], 740
+        for i, t in enumerate(body):
+            lines.append((50, y, t, 9))
+            y -= 12
+            if i == 2:  # 縮排清單
+                for k in range(3):
+                    lines.append((80, y, f"- item {k} of the indented list keeps a hanging indent here", 9))
+                    y -= 12
+            if i == 4:  # 並排兩張圖的小字標籤
+                for k in range(8):
+                    lines.append((60, y, f"panel A label {k} reaction time ms", 6))
+                    lines.append((330, y, f"panel B label {k} accuracy percent", 6))
+                    y -= 8
+        pdf = tmp_path / "single.pdf"
+        _make_pdf(pdf, [lines])
+        flat, _, _ = _flat(pdf)
+        # 清單與圖內標籤各自完整；拿掉它們後，正文依原順序連續
+        items = [f"- item {k} of the indented list keeps a hanging indent here" for k in range(3)]
+        labels = [f"panel {p} label {k} {t}" for k in range(8)
+                  for p, t in (("A", "reaction time ms"), ("B", "accuracy percent"))]
+        rest = flat
+        for frag in items + labels:
+            assert frag in rest
+            rest = rest.replace(frag, " ")
+        assert " ".join(rest.split()) == " ".join(body)
+
+    def test_platform_cover_page_excluded_page_numbers_kept(self, tmp_path):
+        cover = [(50, 740 - i * 14, t) for i, t in enumerate([
+            "This article was downloaded by: [National Taiwan Normal University]",
+            "On: 12 May 2020, At: 03:12",
+            "Publisher: Routledge",
+            "To cite this article: A. Author (2019) A study of things, Journal of Stuff, 12:3, 1-20",
+            "Submit your article to this journal",
+            "View related articles",
+            "Full Terms & Conditions of access and use can be found at the publisher site",
+        ])]
+        body = [(50, 740 - i * 12, t) for i, t in enumerate(_wrap_words(LEFT, 90))]
+        pdf = tmp_path / "cover.pdf"
+        _make_pdf(pdf, [cover, body])
+        flat, text, page_map = _flat(pdf)
+        assert "downloaded by" not in flat.lower()
+        assert "Submit your article" not in flat
+        assert zmod.page_of(text.index("Prior to"), page_map) == 2
+
+    def test_manuscript_line_numbers_excluded(self, tmp_path):
+        body = _wrap_words(LEFT + RIGHT, 90)
+        lines = []
+        for i, t in enumerate(body):
+            lines.append((20, 740 - i * 14, str(i + 1)))
+            lines.append((60, 740 - i * 14, t))
+        pdf = tmp_path / "manuscript.pdf"
+        _make_pdf(pdf, [lines])
+        flat, _, _ = _flat(pdf)
+        assert flat == " ".join((LEFT + RIGHT).split())
+
+    def test_download_watermark_dropped_and_side_text_aside(self, tmp_path):
+        body = [(60, 740 - i * 12, t) for i, t in enumerate(_wrap_words(LEFT, 90))]
+        body.append((60, 30, "Downloaded from https://journals.sagepub.com at UNIV on May 1, 2020", 7))
+        body.append((585, 300, "Psychological Science 31(4)", 7, "F1", 90))
+        pdf = tmp_path / "watermark.pdf"
+        _make_pdf(pdf, [body])
+        flat, text, _ = _flat(pdf)
+        assert "Downloaded from" not in flat
+        assert flat.startswith(" ".join(LEFT.split()))
+
+    def test_ambiguous_layout_warns_with_page(self, tmp_path):
+        """欄間有不少跨越的詞：仍輸出文字，並在 warnings 列出頁碼。"""
+        left, right = _wrap_words(LEFT * 2), _wrap_words(RIGHT * 2)
+        lines = []
+        for i in range(len(left)):
+            lines.append((50, 740 - i * 12, left[i]))
+            lines.append((320, 740 - i * 12, right[i]))
+        # 幾個橫跨欄間的窄片段（如誤排的表格列）
+        for k in range(3):
+            lines.append((180, 740 - (len(left) + 2 + k) * 12,
+                          "this row spans across the gutter between both columns"))
+        p1 = [(50, 740 - i * 12, t) for i, t in enumerate(_wrap_words(LEFT, 90))]
+        pdf = tmp_path / "ambiguous.pdf"
+        _make_pdf(pdf, [p1, lines])
+        res = zmod.extract_pdf(pdf)
+        assert "Prior to" in res.text
+        assert res.layouts[1].ambiguous and not res.layouts[0].ambiguous
+        assert any("第 2 頁" in w for w in res.warnings)
+
+    def test_guide_result_carries_layout_warning(self, tmp_path, monkeypatch):
+        text = "\n\n".join(PAGES)
+        monkeypatch.setattr(zmod, "extract_pdf", lambda p: zmod.ExtractedPDF(
+            text, [0, len(PAGES[0]) + 2], ["第 2 頁版面無法可靠判定"], []))
+        res = zmod.generate_highlight_guide(
+            HighlightGuideRequest(pdf=tmp_path / "x.pdf", output_path=tmp_path / "hl.md"),
+            llm=FakeLLM(LLM_OUT),
+        ) if (tmp_path / "x.pdf").write_bytes(b"%PDF") or True else None
+        assert "第 2 頁版面無法可靠判定" in res.warnings
+
+
+class TestLayoutRegressionsFromLocalCheck:
+    """PR #6 本機檢查回報：單欄頁的圖被當成分欄、論文首頁被誤判為封面。"""
+
+    BODY1 = ["Filler sentence number {} keeps the page realistic and long enough for wrapping.".format(i)
+             for i in range(8)] + ["The IPE consistently matches the fine-grained structure of human"]
+    BODY2 = ["judgments about tower stability across all of the conditions we tested.",
+             "We therefore treat simulation as a plausible account of physical reasoning."]
+    CAPTION = ["Model predictions plotted against participant judgments for all",
+               "towers. The IPE correlates strongly with participants' predictions."]
+
+    def _pdf(self, tmp_path):
+        size = 11
+        p1 = [(60, 740 - i * 24, t, size) for i, t in enumerate(self.BODY1)]
+        p2 = [(60, 740 - i * 24, t, size) for i, t in enumerate(self.BODY2)]
+        y = 680
+        for k in range(8):  # 並排小字圖（座標軸刻度）
+            p2.append((70, y, "0 200 400 600px", 6))
+            p2.append((250, y, f"c{k} a b d", 6))
+            p2.append((420, y, "0 200 400 600px", 6))
+            y -= 9
+        p2.append((60, y - 10, "Figure 2", size, "F2"))
+        p2 += [(60, y - 26 - i * 14, t, size) for i, t in enumerate(self.CAPTION)]
+        p2 += [(60, y - 80 - i * 20, f"Closing sentence number {i} keeps the page realistic.", size)
+               for i in range(12)]
+        pdf = tmp_path / "figure_single.pdf"
+        _make_pdf(pdf, [p1, p2])
+        return pdf
+
+    def test_small_figure_text_not_columns_and_cross_page_sentence_exact(self, tmp_path):
+        pdf = self._pdf(tmp_path)
+        res = zmod.extract_pdf(pdf)
+        assert [lay.columns for lay in res.layouts] == [1, 1]
+        flat = " ".join(res.text.split())
+        main = flat.split("Closing sentence number 11 keeps the page realistic.")[0]
+        assert "600px" not in main and "Model predictions plotted" not in main
+        out = ("===候選===\n原文：The IPE consistently matches the fine-grained structure of human judgments "
+               "about tower stability across all of the conditions we tested.\n類型：finding\n理由：x\n")
+        g = zmod.generate_highlight_guide(
+            HighlightGuideRequest(pdf=pdf, output_path=tmp_path / "hl.md"), llm=FakeLLM(out))
+        assert g.candidates[0].verdict == "EXACT" and g.candidates[0].page == 1
+
+    @pytest.mark.parametrize("first_page", [
+        "Permissions: journals.permissions@oup.com Downloaded from https://academic.oup.com",
+        "Terms and Conditions apply. Downloaded from journals.sagepub.com Permissions: sagepub.com",
+    ])
+    def test_weak_cover_phrases_alone_not_cover(self, first_page):
+        assert not pdf_layout.is_cover_page(first_page, 300)
+        assert pdf_layout.is_cover_page(first_page + " To cite this article: X", 300)
+
+    def test_cover_warned_and_tf_terms_page_excluded(self, tmp_path):
+        cover = [(50, 740, "To cite this article: A. Author (2019) A study, Journal of Stuff"),
+                 (50, 720, "Submit your article to this journal"),
+                 (50, 700, "View related articles")]
+        terms = [(50, 740 - i * 14, t) for i, t in enumerate([
+            "Full terms and conditions of use: http://www.tandfonline.com/page/terms",
+            "This article may be used for research, teaching, and private study purposes.",
+            "Any substantial or systematic reproduction, redistribution, reselling, loan",
+            "The publisher does not give any warranty express or implied.",
+        ])]
+        body = [(50, 740 - i * 12, t) for i, t in enumerate(_wrap_words(LEFT, 90))]
+        pdf = tmp_path / "tf.pdf"
+        _make_pdf(pdf, [cover, terms, body, body])
+        res = zmod.extract_pdf(pdf)
+        assert "private study purposes" not in res.text
+        assert zmod.page_of(res.text.index("Prior to"), res.page_map) == 3
+        assert any("第 1、2 頁判定為出版平台封面" in w for w in res.warnings)
+
+
+def _make_scan_pdf(path: Path, n_pages: int, *, invisible: bool, image: bool, lines=None):
+    """模擬掃描檔：整頁圖片（1×1 灰階放大）＋文字（invisible=True 為 OCR 隱形文字層，3 Tr）。"""
+    lines = lines if lines is not None else [(50, 740 - i * 12, t) for i, t in enumerate(_wrap_words(LEFT, 90))]
+    objs = ["<< /Type /Catalog /Pages 2 0 R >>", None,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray "
+            "/BitsPerComponent 8 /Length 1 >>\nstream\n\x80\nendstream"]
+    kids = []
+    for _ in range(n_pages):
+        ops = "q 612 0 0 792 0 0 cm /Im1 Do Q " if image else ""
+        ops += " ".join(f"BT /F1 9 Tf {'3 Tr ' if invisible else ''}{x} {y} Td ({t}) Tj ET" for x, y, t in lines)
+        objs.append(f"<< /Length {len(ops)} >>\nstream\n{ops}\nendstream")
+        content = len(objs)
+        objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {content} 0 R "
+                    "/Resources << /Font << /F1 3 0 R >> /XObject << /Im1 4 0 R >> >> >>")
+        kids.append(f"{len(objs)} 0 R")
+    objs[1] = f"<< /Type /Pages /Kids [{' '.join(kids)}] /Count {len(kids)} >>"
+    out, offsets = b"%PDF-1.4\n", []
+    for i, o in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n{o}\nendobj\n".encode("latin-1")
+    xref = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
+    out += b"".join(f"{o:010d} 00000 n \n".encode() for o in offsets)
+    out += f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF".encode()
+    path.write_bytes(out)
+
+
+class TestScannedPdfRejected:
+    """維護者決定（2026-12-12）：只處理可直接複製文字的 PDF，掃描檔停止處理並報錯。"""
+
+    def test_ocr_invisible_text_layer_rejected(self, tmp_path):
+        pdf = tmp_path / "ocr.pdf"
+        _make_scan_pdf(pdf, 5, invisible=True, image=True)
+        assert pdf_layout.is_scanned_pdf(pdf)
+        with pytest.raises(ExtractionError, match="掃描檔"):
+            zmod.extract_pdf(pdf)
+
+    def test_full_page_image_with_only_watermark_rejected(self, tmp_path):
+        pdf = tmp_path / "image_only.pdf"
+        _make_scan_pdf(pdf, 4, invisible=False, image=True,
+                       lines=[(50, 20, "This content downloaded from 140.112.1.1 on Tue, 12 May 2020")])
+        assert pdf_layout.is_scanned_pdf(pdf)
+
+    def test_native_pdf_with_background_image_kept(self, tmp_path):
+        pdf = tmp_path / "poster.pdf"
+        _make_scan_pdf(pdf, 4, invisible=False, image=True)
+        assert not pdf_layout.is_scanned_pdf(pdf)
+        assert "Prior to" in zmod.extract_pdf(pdf).text
+
+    def test_native_pdf_kept(self, tmp_path):
+        pdf = tmp_path / "native.pdf"
+        _make_scan_pdf(pdf, 3, invisible=False, image=False)
+        assert not pdf_layout.is_scanned_pdf(pdf)
+
+    def test_sample_pages(self):
+        assert pdf_layout.scan_sample_pages(1) == [0]
+        assert pdf_layout.scan_sample_pages(10) == [1, 5, 8]
+
+
+def test_small_full_width_caption_below_two_columns_not_split(tmp_path):
+    """小字的全寬圖說不參與欄間判定，但仍要判為全寬列，不被欄間切開。"""
+    lines = _columns([LEFT, RIGHT], [50, 320])
+    cap = ("Figure 1. Bilingual participants verified pictures faster when the orientation matched "
+           "the sentence, and the advantage was reliable across all conditions tested here.")
+    lines += [(50, 520 - i * 9, t, 7) for i, t in enumerate(_wrap_words(cap, 120))]
+    pdf = tmp_path / "small_caption.pdf"
+    _make_pdf(pdf, [lines])
+    flat, _, _ = _flat(pdf)
+    assert " ".join(cap.split()) in flat
+    assert " ".join(LEFT.split()) in flat and " ".join(RIGHT.split()) in flat
+
+
+@pytest.mark.parametrize("mark", ["Accepted Article", "Downloaded from https://example.org on May 1"])
+def test_large_rotated_watermark_overlapping_line_starts_keeps_body(tmp_path, mark):
+    """旋轉大字浮水印的範圍與正文行首重疊：只移走旋轉的字，正文首字母不能被吃掉。"""
+    body = _wrap_words(LEFT + RIGHT, 90)
+    lines = [(60, 740 - i * 12, t) for i, t in enumerate(body)]
+    lines.append((75, 250, mark, 40, "F1", 90))
+    pdf = tmp_path / "rotated_mark.pdf"
+    _make_pdf(pdf, [lines])
+    res = zmod.extract_pdf(pdf)
+    main = res.text.split("\n\n")[0]
+    assert " ".join(main.split()) == " ".join(body)
+
+
+class TestDraftWarnings:
+    """維護者決定（2026-12-12）：帶浮水印的未定稿只警告、不阻擋，建議改用正式出版的 PDF。"""
+
+    @pytest.mark.parametrize("sigs, kind", [
+        (["x", "acceptedarticlexx", "yyacceptedarticle"], "Accepted Article"),
+        (["x", "elcitradetpecca", "elcitradetpecca"], "Accepted Article"),  # 旋轉文字逐字反序
+        (["articleinpress", "uncorrectedproof"], "Article in Press／校樣"),
+        (["biorxivpreprintdoi", "notcertifiedbypeerreview"], "bioRxiv／medRxiv preprint"),
+        (["authormanuscript", "body"], "Author Manuscript"),
+        (["arxiv:2401.01234v2[cs.cl]12jan2024", "body"], "arXiv preprint"),
+        (["thisisanacceptedmanuscriptof", "body"], "Accepted Manuscript"),
+    ])
+    def test_detect(self, sigs, kind):
+        assert pdf_layout.detect_draft(sigs)[0] == kind
+
+    @pytest.mark.parametrize("sigs", [
+        ["acceptedarticleonce", "body"],  # 只出現一頁
+        ["appliestoanyauthoracceptedmanuscript(aam)versionarisingfromthissubmission", "body"],
+        ["arxiv:2401.01234v2", "body", "body"][1:],  # 非首頁
+    ])
+    def test_not_draft(self, sigs):
+        assert pdf_layout.detect_draft(sigs) is None
+
+    def test_extract_warns_but_keeps_text(self, tmp_path):
+        pages = []
+        for text in (LEFT, RIGHT):
+            page = [(60, 700 - i * 12, t) for i, t in enumerate(_wrap_words(text, 90))]
+            page.append((40, 300, "Accepted Article", 30, "F1", 90))
+            pages.append(page)
+        pdf = tmp_path / "aa.pdf"
+        _make_pdf(pdf, pages)
+        res = zmod.extract_pdf(pdf)
+        assert res.draft == "Accepted Article"
+        assert any("請改用正式出版的 PDF" in w for w in res.warnings)
+        assert " ".join(LEFT.split()) in " ".join(res.text.split())
+
+    def test_tf_short_terms_page_after_cover(self, tmp_path):
+        cover = [(50, 740, "To cite this article: A. Author (2019) A study, Journal of Stuff"),
+                 (50, 720, "Submit your article to this journal")]
+        terms = [(50, 740, "expressly forbidden. Terms & Conditions of access and use can be found at"),
+                 (50, 728, "http://www.tandfonline.com/page/terms-and-conditions")]
+        body = [(50, 740 - i * 12, t) for i, t in enumerate(_wrap_words(LEFT, 90))]
+        pdf = tmp_path / "tf_short.pdf"
+        _make_pdf(pdf, [cover, terms, body])
+        res = zmod.extract_pdf(pdf)
+        assert "expressly forbidden" not in res.text
+        assert [lay.cover for lay in res.layouts] == [True, True, False]

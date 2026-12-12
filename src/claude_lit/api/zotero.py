@@ -42,6 +42,16 @@ from .models import (
     ZoteroCardsRequest,
     ZoteroCardsResult,
 )
+from .pdf_layout import (
+    PageLayout,
+    analyze_page,
+    contains_center,
+    detect_draft,
+    find_gutters,
+    in_any,
+    is_scanned_pdf,
+    page_signature,
+)
 from .progress import ProgressCallback, ProgressEvent
 
 logger = logging.getLogger("claude_lit_workflow.api.zotero")
@@ -300,39 +310,10 @@ def save_slides_note(
 
 # pdfplumber 預設 x_tolerance=3 會吞掉窄字距排版的詞間空格；調小以保留空格
 _X_TOLERANCE = 1.5
-# 跨越欄間空白的詞占比低於此值，視為雙欄頁
-_GUTTER_CROSS_MAX = 0.03
-_COLUMN_MIN_SHARE = 0.2
-
-
 def find_gutter(words: List[Dict[str, Any]], width: float) -> Optional[float]:
-    """在頁寬 35%–65% 間找雙欄的欄間位置；不是雙欄回 None。
-
-    以跨越候選 x 的詞數最少者為欄間；該處跨越的詞要很少，且左右兩欄都要有足量文字。
-    標題、頁首等橫跨全頁的少數詞允許存在（容忍 _GUTTER_CROSS_MAX）。
-    """
-    if len(words) < 40 or width <= 0:
-        return None
-    best_x, best_cross = None, None
-    steps = 60
-    for i in range(steps + 1):
-        x = width * (0.35 + 0.30 * i / steps)
-        cross = sum(1 for w in words if w["x0"] < x < w["x1"])
-        if best_cross is None or cross < best_cross:
-            best_x, best_cross = x, cross
-    left = sum(1 for w in words if w["x1"] <= best_x)
-    right = sum(1 for w in words if w["x0"] >= best_x)
-    n = len(words)
-    if best_cross / n > _GUTTER_CROSS_MAX:
-        return None
-    if left / n < _COLUMN_MIN_SHARE or right / n < _COLUMN_MIN_SHARE:
-        return None
-    # 同一行左右都有字的比例要高，否則只是單欄縮排或圖表
-    left_tops = {round(w["top"]) for w in words if w["x1"] <= best_x}
-    right_tops = {round(w["top"]) for w in words if w["x0"] >= best_x}
-    if len(left_tops & right_tops) < 0.3 * min(len(left_tops), len(right_tops)):
-        return None
-    return best_x
+    """雙欄頁的欄間位置；不是雙欄回 None（相容舊介面，判定規則見 pdf_layout.find_gutters）。"""
+    gutters, _ = find_gutters(words, width)
+    return gutters[0] if len(gutters) == 1 else None
 
 
 # 比正文字級小這麼多（pt）的字視為圖說、註腳、頁首等「旁文」
@@ -440,19 +421,23 @@ def running_heads(pages) -> List[set]:
     return result
 
 
-def region_text(region, remove: Optional[set] = None) -> Tuple[str, str]:
+def region_text(
+    region, remove: Optional[set] = None, body_size: Optional[float] = None
+) -> Tuple[str, str]:
     """抽取一個區域（整頁或單欄），回傳 (正文, 旁文)。
 
     旁文包括：頁首頁尾（remove）、圖表標題、比正文主字級小的字（圖內文字、註腳）。
     插在句子中間的旁文若照位置抽取，會把正文句子切斷；分開後兩者都保留，旁文仍可比對。
     小字占比過高時視為版面特殊，只移走頁首頁尾與圖表標題。
+    body_size：正文字級；分區抽取時由整頁決定，避免只有圖內小字的區域把小字當正文。
     """
     aside_keys = set(remove or ()) | caption_char_keys(region)
     chars = [c for c in region.chars if (c.get("text") or "").strip()]
     if not chars:
         return region.extract_text(x_tolerance=_X_TOLERANCE) or "", ""
-    sizes = Counter(_size_bucket(c) for c in chars if _char_key(c) not in aside_keys)
-    body_size = sizes.most_common(1)[0][0] if sizes else None
+    if body_size is None:
+        sizes = Counter(_size_bucket(c) for c in chars if _char_key(c) not in aside_keys)
+        body_size = sizes.most_common(1)[0][0] if sizes else None
     small = {
         _char_key(c) for c in chars
         if body_size is not None and _size_bucket(c) < body_size - _SMALL_FONT_DELTA
@@ -471,32 +456,109 @@ def region_text(region, remove: Optional[set] = None) -> Tuple[str, str]:
     return main, aside
 
 
-def page_text(page, remove: Optional[set] = None) -> Tuple[str, str]:
-    """抽取單頁 (正文, 旁文)；雙欄頁先依欄間裁切，左欄再右欄，避免左右逐行交錯。"""
+def _body_size(page, remove: set) -> Optional[float]:
+    sizes = Counter(
+        _size_bucket(c) for c in page.chars
+        if (c.get("text") or "").strip() and _char_key(c) not in remove
+    )
+    return sizes.most_common(1)[0][0] if sizes else None
+
+
+def page_layout(page, page_index: int = 0, n_pages: int = 1, after_cover: bool = False) -> PageLayout:
     words = page.extract_words(x_tolerance=_X_TOLERANCE)
-    gutter = find_gutter(words, float(page.width))
-    if gutter is None:
+    return analyze_page(
+        words, tuple(float(v) for v in page.bbox),
+        page_index=page_index, n_pages=n_pages, after_cover=after_cover,
+    )
+
+
+def page_text(
+    page, remove: Optional[set] = None, layout: Optional[PageLayout] = None
+) -> Tuple[str, str]:
+    """抽取單頁 (正文, 旁文)，依版面分區後照閱讀順序相接。
+
+    全寬區（標題、摘要）先、各欄由左至右、頁中與頁底的全寬區最後；
+    浮水印與稿件行號丟掉，旋轉的側邊文字移到旁文；平台封面頁整頁不輸出。
+    """
+    layout = layout or page_layout(page)
+    if layout.cover:
+        return "", ""
+    if layout.simple:
         return region_text(page, remove)
-    x0, top, x1, bottom = page.bbox
-    lm, la = region_text(page.crop((x0, top, x0 + gutter, bottom)), remove)
-    rm, ra = region_text(page.crop((x0 + gutter, top, x1, bottom)), remove)
-    return f"{lm}\n{rm}", "\n".join(t for t in (la, ra) if t.strip())
+
+    remove = set(remove or ())
+    # 旋轉文字的範圍只套用在旋轉的字：範圍與正文行首重疊時不能連正文一起移走
+    if layout.aside:
+        remove |= {_char_key(c) for c in page.chars
+                   if not c.get("upright", True) and in_any(c, layout.aside)}
+
+    def dropped(o) -> bool:
+        if layout.drop and in_any(o, layout.drop):
+            return True
+        return bool(layout.drop_rotated) and o.get("object_type") == "char" \
+            and not o.get("upright", True) and in_any(o, layout.drop_rotated)
+
+    base = page.filter(lambda o: not dropped(o)) if (layout.drop or layout.drop_rotated) else page
+    if len(layout.regions) <= 1:
+        return region_text(base, remove)
+
+    size = _body_size(base, remove)
+    mains, asides = [], []
+    for region in layout.regions:
+        box = region.bbox
+        part = base.filter(lambda o, box=box: contains_center(o, box))
+        if not any((c.get("text") or "").strip() for c in part.chars):
+            continue
+        m, a = region_text(part, remove, body_size=size)
+        if m.strip():
+            mains.append(m)
+        if a.strip():
+            asides.append(a)
+    return "\n".join(mains), "\n".join(asides)
 
 
-def extract_pages(pdf_path: Path) -> Tuple[str, PageMap]:
-    """逐頁抽取 PDF 文字，回傳 (全文, 頁碼區段表)。
+@dataclass
+class ExtractedPDF:
+    """PDF 抽取結果：全文、頁碼區段表、版面警告與各頁版面。"""
 
-    全文 = 各頁正文依序相接，之後才是各頁旁文（頁首頁尾、圖表標題、小字）。
+    text: str
+    page_map: "PageMap"
+    warnings: List[str]
+    layouts: List[PageLayout]
+    draft: Optional[str] = None  # 未定稿種類（Accepted Article、arXiv preprint 等）
+
+
+def _page_list(pages: List[int]) -> str:
+    return "、".join(str(p) for p in pages[:10]) + ("…" if len(pages) > 10 else "")
+
+
+def extract_pdf(pdf_path: Path, max_pages: Optional[int] = None) -> ExtractedPDF:
+    """逐頁抽取 PDF 文字（版面感知），回傳全文、頁碼區段表與版面警告。
+
+    全文 = 各頁正文依序相接，之後才是各頁旁文（頁首頁尾、圖表標題、小字、側邊文字）。
     跨頁的句子因此不會被頁首或圖說切斷。頁碼區段表記錄每段文字的起點與所屬頁碼，
-    旁文雖排在全文末，仍對應回原頁。
+    旁文雖排在全文末，仍對應回原頁；封面頁沒有文字，但不影響其他頁的頁碼。
+    max_pages：只抽前幾頁（評估腳本用）。
+    掃描檔（含加了 OCR 文字層者）直接報錯，不輸出品質不明的結果。
+    帶浮水印的未定稿（Accepted Article、preprint 等）只在 warnings 建議改用正式版，不阻擋。
     """
     import pdfplumber
 
+    if is_scanned_pdf(pdf_path):
+        raise ExtractionError(
+            "這是掃描檔，本工具只處理可直接複製文字的 PDF",
+            hint="請改用出版社的原生 PDF；OCR 文字層的品質無法保證逐字比對",
+        )
     try:
         with pdfplumber.open(str(pdf_path)) as pdf:
-            pages = list(pdf.pages)
+            pages = list(pdf.pages)[:max_pages] if max_pages else list(pdf.pages)
+            n = len(pdf.pages)
+            layouts: List[PageLayout] = []
+            for i, p in enumerate(pages):
+                layouts.append(page_layout(p, i, n, after_cover=bool(layouts) and layouts[-1].cover))
             heads = running_heads(pages)
-            parts = [page_text(p, heads[i]) for i, p in enumerate(pages)]
+            parts = [page_text(p, heads[i], layouts[i]) for i, p in enumerate(pages)]
+            draft = detect_draft([page_signature(p.chars) for p in pages])
     except Exception as e:
         raise ExtractionError(f"PDF 抽取失敗：{e}", hint="請確認 PDF 未加密且非純掃描影像") from e
 
@@ -515,7 +577,26 @@ def extract_pages(pdf_path: Path) -> Tuple[str, PageMap]:
     for i, (_, aside) in enumerate(parts, 1):
         if aside.strip():
             add(aside, i)
-    return "\n\n".join(chunks), page_map
+
+    warnings: List[str] = []
+    if draft:
+        warnings.append(draft[1])
+    covers = [i for i, lay in enumerate(layouts, 1) if lay.cover]
+    if covers:
+        warnings.append(f"第 {_page_list(covers)} 頁判定為出版平台封面，未納入正文")
+    unsure = [i for i, lay in enumerate(layouts, 1) if lay.ambiguous]
+    if unsure:
+        warnings.append(
+            f"第 {_page_list(unsure)} 頁版面無法可靠判定，可能有欄序交錯；"
+            "這些頁的候選仍保留，引文若斷句異常請對照 PDF"
+        )
+    return ExtractedPDF("\n\n".join(chunks), page_map, warnings, layouts, draft[0] if draft else None)
+
+
+def extract_pages(pdf_path: Path) -> Tuple[str, PageMap]:
+    """逐頁抽取 PDF 文字，回傳 (全文, 頁碼區段表)；版面警告見 extract_pdf。"""
+    res = extract_pdf(pdf_path)
+    return res.text, res.page_map
 
 
 def page_of(offset: int, page_map) -> Optional[int]:
@@ -772,9 +853,11 @@ def generate_highlight_guide(
             from .errors import SourceNotFoundError
             raise SourceNotFoundError(f"找不到 PDF 檔案：{pdf_path}", hint="請確認檔案路徑是否正確")
         title = pdf_path.stem
-    full_text, page_starts = extract_pages(pdf_path)
+    extracted = extract_pdf(pdf_path)
+    full_text, page_starts = extracted.text, extracted.page_map
+    warnings.extend(extracted.warnings)
     if len(full_text.strip()) < 200:
-        raise ExtractionError("PDF 幾乎沒有可抽取的文字", hint="可能是掃描檔，請先在 Zotero 做 OCR")
+        raise ExtractionError("PDF 幾乎沒有可抽取的文字", hint="可能是掃描檔；本工具只處理可直接複製文字的 PDF")
     if len(full_text) > _GUIDE_MAX_CHARS:
         warnings.append(f"全文超過 {_GUIDE_MAX_CHARS} 字元，只就前段挑選候選")
 

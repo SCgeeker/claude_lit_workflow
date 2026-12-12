@@ -146,3 +146,6 @@ Thumbs.db
 
 # Claude Code 本地設定
 .claude/settings.local.json
+
+# 版面評估（scripts/eval_layout.py）的本機清單與結果：含期刊 PDF 路徑，不進版控
+/eval/
