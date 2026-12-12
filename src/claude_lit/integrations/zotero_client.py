@@ -143,8 +143,10 @@ class ZoteroClient:
         raw = self._get_json(f"items/{key}")
         return raw.get("data", raw)
 
-    def children(self, key: str) -> List[Dict[str, Any]]:
-        raw = self._get_json(f"items/{key}/children")
+    def children(self, key: str, item_type: Optional[str] = None) -> List[Dict[str, Any]]:
+        """子項目。標注必須以 item_type="annotation" 索取：Local API 預設不回傳標注。"""
+        params = {"itemType": item_type} if item_type else None
+        raw = self._get_json(f"items/{key}/children", params=params)
         return [r.get("data", r) for r in raw]
 
     def search(self, query: str) -> List[Dict[str, Any]]:
@@ -218,7 +220,7 @@ class ZoteroClient:
         ]
 
     def annotations(self, attachment_key: str) -> List[Dict[str, Any]]:
-        anns = [c for c in self.children(attachment_key) if c.get("itemType") == "annotation"]
+        anns = self.children(attachment_key, item_type="annotation")
         return sorted(anns, key=lambda a: a.get("annotationSortIndex") or "")
 
     def attachment_path(self, attachment: Dict[str, Any]) -> Optional[Path]:

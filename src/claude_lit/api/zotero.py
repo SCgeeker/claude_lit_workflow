@@ -45,7 +45,8 @@ logger = logging.getLogger("claude_lit_workflow.api.zotero")
 
 SUMMARY_TAG = "claude-lit/summary"
 HIGHLIGHT_GUIDE_TAG = "claude-lit/highlight-guide"
-_GUIDE_MAX_CHARS = 50000
+# 與 zettel 相同的上限（api.prompts._ZETTEL_MAX_CHARS）：整篇論文含討論都能進入挑選範圍
+_GUIDE_MAX_CHARS = 120000
 _ILLEGAL_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 # Zotero reader 預設標注色盤
@@ -61,9 +62,31 @@ ZOTERO_COLORS = {
 }
 
 
+def _rgb(hex_color: str) -> Optional[Tuple[int, int, int]]:
+    h = hex_color.lstrip("#")
+    if len(h) == 3:
+        h = "".join(ch * 2 for ch in h)
+    if not re.fullmatch(r"[0-9a-f]{6}", h):
+        return None
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
 def color_name(hex_color: Optional[str]) -> str:
-    c = (hex_color or "").lower()
-    return ZOTERO_COLORS.get(c, c.lstrip("#") or "none")
+    """標注色 → 色名；不在 Zotero 色盤的自訂色對應到最接近的色名（RGB 距離）。"""
+    c = (hex_color or "").strip().lower()
+    if not c:
+        return "none"
+    if not c.startswith("#"):
+        c = "#" + c
+    if c in ZOTERO_COLORS:
+        return ZOTERO_COLORS[c]
+    rgb = _rgb(c)
+    if rgb is None:
+        return c.lstrip("#")
+    return min(
+        ZOTERO_COLORS.items(),
+        key=lambda kv: sum((a - b) ** 2 for a, b in zip(rgb, _rgb(kv[0]))),
+    )[1]
 
 
 def _safe_filename(name: str, max_len: int = 80) -> str:
@@ -172,8 +195,57 @@ def save_slides_note(
 # ── 1b：畫線候選提示 ──────────────────────────────────────────────────────────
 
 
+# pdfplumber 預設 x_tolerance=3 會吞掉窄字距排版的詞間空格；調小以保留空格
+_X_TOLERANCE = 1.5
+# 跨越欄間空白的詞占比低於此值，視為雙欄頁
+_GUTTER_CROSS_MAX = 0.03
+_COLUMN_MIN_SHARE = 0.2
+
+
+def find_gutter(words: List[Dict[str, Any]], width: float) -> Optional[float]:
+    """在頁寬 35%–65% 間找雙欄的欄間位置；不是雙欄回 None。
+
+    以跨越候選 x 的詞數最少者為欄間；該處跨越的詞要很少，且左右兩欄都要有足量文字。
+    標題、頁首等橫跨全頁的少數詞允許存在（容忍 _GUTTER_CROSS_MAX）。
+    """
+    if len(words) < 40 or width <= 0:
+        return None
+    best_x, best_cross = None, None
+    steps = 60
+    for i in range(steps + 1):
+        x = width * (0.35 + 0.30 * i / steps)
+        cross = sum(1 for w in words if w["x0"] < x < w["x1"])
+        if best_cross is None or cross < best_cross:
+            best_x, best_cross = x, cross
+    left = sum(1 for w in words if w["x1"] <= best_x)
+    right = sum(1 for w in words if w["x0"] >= best_x)
+    n = len(words)
+    if best_cross / n > _GUTTER_CROSS_MAX:
+        return None
+    if left / n < _COLUMN_MIN_SHARE or right / n < _COLUMN_MIN_SHARE:
+        return None
+    # 同一行左右都有字的比例要高，否則只是單欄縮排或圖表
+    left_tops = {round(w["top"]) for w in words if w["x1"] <= best_x}
+    right_tops = {round(w["top"]) for w in words if w["x0"] >= best_x}
+    if len(left_tops & right_tops) < 0.3 * min(len(left_tops), len(right_tops)):
+        return None
+    return best_x
+
+
+def page_text(page) -> str:
+    """抽取單頁文字；雙欄頁先依欄間裁切，左欄再右欄，避免左右逐行交錯。"""
+    words = page.extract_words(x_tolerance=_X_TOLERANCE)
+    gutter = find_gutter(words, float(page.width))
+    if gutter is None:
+        return page.extract_text(x_tolerance=_X_TOLERANCE) or ""
+    x0, top, x1, bottom = page.bbox
+    left = page.crop((x0, top, x0 + gutter, bottom)).extract_text(x_tolerance=_X_TOLERANCE) or ""
+    right = page.crop((x0 + gutter, top, x1, bottom)).extract_text(x_tolerance=_X_TOLERANCE) or ""
+    return f"{left}\n{right}"
+
+
 def extract_pages(pdf_path: Path) -> Tuple[str, List[int]]:
-    """逐頁抽取 PDF 文字，回傳 (全文, 各頁起始字元位置)；頁碼 = 索引 + 1。"""
+    """逐頁抽取 PDF 文字（雙欄頁依欄抽取），回傳 (全文, 各頁起始字元位置)；頁碼 = 索引 + 1。"""
     import pdfplumber
 
     texts: List[str] = []
@@ -182,7 +254,7 @@ def extract_pages(pdf_path: Path) -> Tuple[str, List[int]]:
     try:
         with pdfplumber.open(str(pdf_path)) as pdf:
             for page in pdf.pages:
-                t = page.extract_text() or ""
+                t = page_text(page)
                 starts.append(pos)
                 texts.append(t)
                 pos += len(t) + 2  # "\n\n" 分隔
@@ -232,6 +304,27 @@ def parse_highlight_candidates(llm_output: str) -> List[Dict[str, str]]:
     return out
 
 
+_WORD_CHAR = re.compile(r"[\w’'\-]")
+_SENTENCE_BREAK = re.compile(r"[.!?。！？]\s+")
+
+
+def snap_span(text: str, start: int, end: int) -> Tuple[int, int]:
+    """把偏移比對到的 span 對齊詞邊界，並去掉開頭殘句。
+
+    DRIFTED_MINOR 的滑窗 span 可能從詞中間開始（如 `pants’ predictions.`）。
+    先把起訖擴到完整的詞；若開頭前 30% 內有句末標點，從下一句開始。
+    """
+    while start > 0 and _WORD_CHAR.match(text[start - 1]) and _WORD_CHAR.match(text[start]):
+        start -= 1
+    while end < len(text) and end > 0 and _WORD_CHAR.match(text[end - 1]) and _WORD_CHAR.match(text[end]):
+        end += 1
+    span = text[start:end]
+    m = _SENTENCE_BREAK.search(span)
+    if m and m.end() <= 0.3 * len(span):
+        start += m.end()
+    return start, end
+
+
 def ground_candidates(
     raw: List[Dict[str, str]], full_text: str, page_starts: List[int]
 ) -> Tuple[List[HighlightCandidate], int, int]:
@@ -252,7 +345,11 @@ def ground_candidates(
             flagged += 1
             quote, offset, page = c["quote"], 10**9, None
         else:
-            quote = re.sub(r"\s+", " ", g.matched_span or c["quote"]).strip()
+            span = g.matched_span or c["quote"]
+            if g.char_offset and g.verdict not in ("EXACT", "EXACT_NOSPACE"):
+                s0, s1 = snap_span(full_text, *g.char_offset)
+                span = full_text[s0:s1]
+            quote = re.sub(r"\s+", " ", span).strip()
             offset = g.char_offset[0] if g.char_offset else 10**9
             page = page_of(offset, page_starts) if g.char_offset else None
         if quote in seen:
@@ -463,7 +560,7 @@ def _year(item: Dict[str, Any]) -> Optional[str]:
 def _color_selected(ann: Dict[str, Any], colors: Optional[List[str]]) -> bool:
     if not colors:
         return True
-    wanted = {c.lower().lstrip("#") for c in colors}
+    wanted = {c.strip().lower().lstrip("#") for c in colors}
     hex_c = (ann.get("annotationColor") or "").lower()
     return hex_c.lstrip("#") in wanted or color_name(hex_c) in wanted
 
@@ -500,6 +597,7 @@ def generate_zotero_cards(
 
     wanted_types = {t.lower() for t in request.annotation_types}
     anns: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    empty = 0
     for att in src.attachments:
         for ann in _zotero_call(client.annotations, att["key"]):
             if (ann.get("annotationType") or "").lower() not in wanted_types:
@@ -509,8 +607,11 @@ def generate_zotero_cards(
             text = (ann.get("annotationText") or "").strip()
             comment = (ann.get("annotationComment") or "").strip()
             if not text and not comment:
+                empty += 1
                 continue
             anns.append((att, ann))
+    if empty:
+        warnings.append(f"{empty} 條標注沒有文字也沒有筆記（多為圖片或空白畫線），未產生卡片")
     if not anns:
         raise ZoteroError(
             f"「{src.title}」沒有符合條件的畫線或筆記",
@@ -534,7 +635,7 @@ def generate_zotero_cards(
         name = f"{_safe_filename(cite_key)}-{ann_key}"
         expected.add(f"{name}.md")
         path = out_dir / f"{name}.md"
-        text = (ann.get("annotationText") or "").strip()
+        text = re.sub(r"\s+", " ", ann.get("annotationText") or "").strip()
         comment = _strip_html(ann.get("annotationComment") or "")
         page = (ann.get("annotationPageLabel") or "").strip() or None
         color = color_name(ann.get("annotationColor"))
@@ -552,6 +653,7 @@ def generate_zotero_cards(
             "zotero_annotation": ann_key,
             "page": page,
             "color": color,
+            "color_hex": (ann.get("annotationColor") or "").lower() or None,
             "annotation_type": ann.get("annotationType"),
             "tags": list(dict.fromkeys(tags)),
             "created": today,

@@ -100,6 +100,14 @@ def _wrap(data):
     return {"key": data["key"], "data": data}
 
 
+def _attachment_children(kwargs):
+    """Zotero 10.0.10 實測：附件的 /children 預設不含標注，需帶 itemType=annotation。"""
+    params = kwargs.get("params") or {}
+    if params.get("itemType") == "annotation":
+        return FakeResp(200, [_wrap(a) for a in ANNS])
+    return FakeResp(200, [])
+
+
 def make_routes(**overrides):
     api = f"{BASE}/api/users/0"
     routes = {
@@ -107,7 +115,7 @@ def make_routes(**overrides):
         ("GET", f"{api}/items/ABCD1234"): FakeResp(200, _wrap(ITEM)),
         ("GET", f"{api}/items/PDF00001"): FakeResp(200, _wrap(ATT)),
         ("GET", f"{api}/items/ABCD1234/children"): FakeResp(200, [_wrap(ATT)]),
-        ("GET", f"{api}/items/PDF00001/children"): FakeResp(200, [_wrap(a) for a in ANNS]),
+        ("GET", f"{api}/items/PDF00001/children"): _attachment_children,
         ("GET", f"{api}/items"): FakeResp(200, [_wrap(ITEM)]),
         ("POST", f"{api}/items"): FakeResp(200, {"success": {"0": "NOTE0001"}}),
     }
@@ -426,3 +434,151 @@ class TestSlidesNote:
         note = session.calls[-1][2]["json"][0]
         assert note["tags"] == [{"tag": zmod.SUMMARY_TAG}]
         assert "<li>一</li>" in note["note"]
+
+
+# ── 雙欄 PDF 抽取（實測回報 #2 的回歸測試）────────────────────────────────────
+
+
+def _make_pdf(path: Path, lines_per_page):
+    """寫一份最小 PDF；lines_per_page 每頁為 [(x, y, text), ...]，Helvetica 9pt。"""
+    objs = ["<< /Type /Catalog /Pages 2 0 R >>", None,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    kids = []
+    for lines in lines_per_page:
+        ops = " ".join(f"BT /F1 9 Tf {x} {y} Td ({t}) Tj ET" for x, y, t in lines)
+        objs.append(f"<< /Length {len(ops)} >>\nstream\n{ops}\nendstream")
+        content = len(objs)
+        objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {content} 0 R "
+                    "/Resources << /Font << /F1 3 0 R >> >> >>")
+        kids.append(f"{len(objs)} 0 R")
+    objs[1] = f"<< /Type /Pages /Kids [{' '.join(kids)}] /Count {len(kids)} >>"
+    out, offsets = b"%PDF-1.4\n", []
+    for i, o in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n{o}\nendobj\n".encode()
+    xref = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
+    out += b"".join(f"{o:010d} 00000 n \n".encode() for o in offsets)
+    out += f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF".encode()
+    path.write_bytes(out)
+
+
+def _wrap_words(text, width=48):
+    lines, cur = [], ""
+    for w in text.split():
+        if len(cur) + len(w) + 1 > width:
+            lines.append(cur)
+            cur = w
+        else:
+            cur = f"{cur} {w}".strip()
+    return lines + [cur]
+
+
+LEFT = ("Prior to the twentieth century, theories of knowledge were inherently perceptual. "
+        "Philosophers assumed that cognition operates on images derived from experience. ") * 3
+RIGHT = ("A perceptual theory of knowledge can implement a fully functional conceptual system. "
+         "Perceptual symbols are schematic records of neural states during perception. ") * 3
+
+
+class TestTwoColumnExtraction:
+    def _two_col_pdf(self, tmp_path):
+        left, right = _wrap_words(LEFT), _wrap_words(RIGHT)
+        lines = []
+        for i in range(max(len(left), len(right))):
+            y = 740 - i * 12
+            if i < len(left):
+                lines.append((50, y, left[i]))
+            if i < len(right):
+                lines.append((320, y, right[i]))
+        pdf = tmp_path / "two_col.pdf"
+        _make_pdf(pdf, [lines])
+        return pdf
+
+    def test_columns_not_interleaved(self, tmp_path):
+        text, starts = zmod.extract_pages(self._two_col_pdf(tmp_path))
+        flat = " ".join(text.split())
+        # 跨行的句子要能完整讀出（逐行交錯時會被另一欄切斷）
+        assert "theories of knowledge were inherently perceptual. Philosophers assumed" in flat
+        assert "can implement a fully functional conceptual system. Perceptual symbols" in flat
+        assert flat.index("Prior to") < flat.index("A perceptual theory")
+
+    def test_two_column_candidates_grounded(self, tmp_path):
+        out = ("===候選===\n原文：Philosophers assumed that cognition operates on images derived from experience.\n"
+               "類型：claim\n理由：x\n===候選===\n原文：Perceptual symbols are schematic records of neural "
+               "states during perception.\n類型：definition\n理由：y\n")
+        res = zmod.generate_highlight_guide(
+            HighlightGuideRequest(pdf=self._two_col_pdf(tmp_path), output_path=tmp_path / "hl.md"),
+            llm=FakeLLM(out),
+        )
+        assert res.erased == 0 and len(res.candidates) == 2
+
+    def test_single_column_untouched(self, tmp_path):
+        lines = [(50, 740 - i * 12, t) for i, t in enumerate(_wrap_words(LEFT + RIGHT, 100))]
+        pdf = tmp_path / "one_col.pdf"
+        _make_pdf(pdf, [lines])
+        text, _ = zmod.extract_pages(pdf)
+        assert "inherently perceptual. Philosophers assumed" in " ".join(text.split())
+
+
+# ── 實測回報 #3、#4 的回歸測試 ────────────────────────────────────────────────
+
+
+def _client_with_anns(anns):
+    def children(kwargs):
+        if (kwargs.get("params") or {}).get("itemType") == "annotation":
+            return FakeResp(200, [_wrap(a) for a in anns])
+        return FakeResp(200, [])
+
+    routes = make_routes()
+    routes[("GET", f"{BASE}/api/users/0/items/PDF00001/children")] = children
+    s = FakeSession(routes)
+    return ZoteroClient(local_url=BASE, local_api_key="K", session=s)
+
+
+def _ann(key, color, text="Some highlighted words.", comment=""):
+    return {"key": key, "itemType": "annotation", "parentItem": "PDF00001",
+            "annotationType": "highlight", "annotationText": text, "annotationComment": comment,
+            "annotationColor": color, "annotationPageLabel": "1",
+            "annotationSortIndex": key, "tags": []}
+
+
+class TestCustomColorsAndCleanup:
+    def test_nearest_color_name(self):
+        assert zmod.color_name("#ff0000") == "red"
+        assert zmod.color_name("#ffd100") == "yellow"
+        assert zmod.color_name("#FFD400") == "yellow"
+        assert zmod.color_name("") == "none"
+
+    def test_custom_colors_filter_and_label(self, tmp_path):
+        client = _client_with_anns([_ann("A0000001", "#ff0000"), _ann("A0000002", "#ffd100")])
+        res = zmod.generate_zotero_cards(
+            ZoteroCardsRequest(zotero_item="ABCD1234", output_dir=tmp_path, colors=["red"],
+                               color_labels={"red": "question"}),
+            client=client,
+        )
+        assert [Path(f).name for f in res.card_files] == ["barsalou1999perceptual-A0000001.md"]
+        fm = Path(res.card_files[0]).read_text(encoding="utf-8").split("---")[1]
+        assert "zotero/red" in fm and "question" in fm and "color_hex: '#ff0000'" in fm
+
+    def test_empty_annotations_warned_and_quote_whitespace(self, tmp_path):
+        client = _client_with_anns([
+            _ann("A0000001", "#ffd400", text="size  discrimination\nacross  trials"),
+            _ann("A0000002", "#ffd400", text="   "),
+        ])
+        res = zmod.generate_zotero_cards(
+            ZoteroCardsRequest(zotero_item="ABCD1234", output_dir=tmp_path), client=client
+        )
+        assert res.created == 1
+        assert any("1 條標注沒有文字也沒有筆記" in w for w in res.warnings)
+        assert "> size discrimination across trials" in Path(res.card_files[0]).read_text(encoding="utf-8")
+
+    def test_snap_span_to_word_and_sentence(self):
+        text = ("We tested participants’ predictions. The model matches the fine-grained "
+                "account of reference resolution in every condition we ran.")
+        start = text.index("pants’")
+        s0, s1 = zmod.snap_span(text, start, len(text) - 2)
+        assert text[s0:s1] == ("The model matches the fine-grained account of reference "
+                               "resolution in every condition we ran")
+        # 只差在詞中間起訖時，擴到完整的詞
+        s0, s1 = zmod.snap_span(text, text.index("ticipants"), text.index("ictions") + 3)
+        assert text[s0:s1] == "participants’ predictions"
