@@ -155,7 +155,7 @@ _BOLD_PAT = re.compile(r"\*\*(.+?)\*\*")
 # LaTeX：$$...$$（區塊）與 $...$（行內）。行內需含 LaTeX 特徵或為單一字母，避免誤吃金額
 _DISPLAY_MATH = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
 _INLINE_MATH = re.compile(r"(?<![\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)")
-_LATEX_HINT = re.compile(r"[\\^_{}]|^[A-Za-z]$")
+_LATEX_HINT = re.compile(r"[\\^_{}=<>±×≤≥≈]|^[A-Za-z]$")
 
 
 def _inline(text: str) -> str:
@@ -198,18 +198,30 @@ def slides_to_note_html(title: str, slides: List[Dict[str, str]], *, provider: s
             continue
         heading = re.sub(r"^投影片\s*\d+\s*", "", s.get("title", "")).strip() or s.get("title", "")
         body = s.get("content", "")
+        # 跨行的 $$…$$ 先併成一行，才能整塊轉成數學節點
+        body = _DISPLAY_MATH.sub(lambda m: "$$" + " ".join(m.group(1).split()) + "$$", body)
         lines = [ln for ln in body.splitlines() if ln.strip()]
         sub_title = None
         if lines and re.match(r"^\s*標題[：:]", lines[0]):
             sub_title = re.sub(r"^\s*標題[：:]\s*", "", lines.pop(0))
         lines = [ln for ln in lines if not re.match(r"^\s*內容[：:]\s*$", ln)]
         parts.append(f"<h2>{_inline(sub_title or heading)}</h2>")
-        bullets = [_BULLET_PAT.sub("", ln) for ln in lines if _BULLET_PAT.match(ln)]
-        others = [ln for ln in lines if not _BULLET_PAT.match(ln)]
-        for ln in others:
-            parts.append(f"<p>{_inline(ln)}</p>")
-        if bullets:
-            parts.append("<ul>" + "".join(f"<li>{_inline(b)}</li>" for b in bullets) + "</ul>")
+        # 依原順序輸出：連續條列併成一個 <ul>；獨立數學式自成區塊，不包在 <p> 裡
+        bullets: List[str] = []
+
+        def flush():
+            if bullets:
+                parts.append("<ul>" + "".join(f"<li>{b}</li>" for b in bullets) + "</ul>")
+                bullets.clear()
+
+        for ln in lines:
+            if _BULLET_PAT.match(ln):
+                bullets.append(_inline(_BULLET_PAT.sub("", ln)))
+                continue
+            flush()
+            rendered = _inline(ln)
+            parts.append(rendered if rendered.startswith("<pre") else f"<p>{rendered}</p>")
+        flush()
     return "\n".join(parts)
 
 

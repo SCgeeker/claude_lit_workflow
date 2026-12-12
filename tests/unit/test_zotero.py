@@ -642,3 +642,16 @@ class TestNoteMathAndDisclaimer:
         for out in (zmod.highlight_guide_markdown("T", cands), zmod.highlight_guide_html("T", cands, "PDF00001")):
             assert "只有引文經過逐字比對" in out and "AI 產出" in out
             assert "每段都已逐字比對" not in out
+
+
+class TestNoteOrderAndMath:
+    def test_order_preserved_and_display_math_not_in_p(self):
+        slides = [{"title": "投影片1", "type": "content", "content": (
+            "標題：模型\n內容：\n• 第一點\n其核心數學邏輯如下：\n$$P(h|d) =\n\\frac{a}{b}$$\n• 第二點 $r = 0.99$"
+        )}]
+        out = zmod.slides_to_note_html("T", slides)
+        body = out.split("<h2>模型</h2>")[1]
+        assert body.index("第一點") < body.index("其核心數學邏輯如下") < body.index('<pre class="math">') < body.index("第二點")
+        assert "<p><pre" not in out
+        assert r'<pre class="math">$$P(h|d) = \frac{a}{b}$$</pre>' in out
+        assert '<span class="math">$r = 0.99$</span>' in out
