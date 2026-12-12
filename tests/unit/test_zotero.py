@@ -774,6 +774,48 @@ class TestCaptionsMovedAside:
         assert " ".join(text.split()) == " ".join(LEFT.split())
 
 
+class TestUnlabeledCandidates:
+    """實測回報：模型只在第一段寫「原文：」，其餘區塊直接寫引文，舊解析器靜默丟段。"""
+
+    OUT = """===候選===
+原文：Prior to the twentieth century, theories of knowledge were inherently perceptual.
+類型：contrast
+理由：歷史背景
+===候選===
+A perceptual theory of knowledge can implement a fully
+functional conceptual system.
+類型：claim
+理由：全文主張
+===候選===
+"Perceptual symbols are modal and analogical."
+===候選===
+類型：claim
+理由：只有標籤沒有原文
+"""
+
+    def test_unlabeled_text_before_first_field_is_quote(self):
+        cands = zmod.parse_highlight_candidates(self.OUT)
+        assert [c["quote"] for c in cands] == [
+            "Prior to the twentieth century, theories of knowledge were inherently perceptual.",
+            "A perceptual theory of knowledge can implement a fully functional conceptual system.",
+            "Perceptual symbols are modal and analogical.",
+        ]
+        assert cands[1]["category"] == "claim" and cands[1]["reason"] == "全文主張"
+        assert len(zmod.candidate_blocks(self.OUT)) == 4
+
+    def test_labeled_quote_wins_over_preamble(self):
+        out = "===候選===\n以下是第一段：\n原文：Perceptual symbols are modal.\n類型：claim\n"
+        assert zmod.parse_highlight_candidates(out)[0]["quote"] == "Perceptual symbols are modal."
+
+    def test_warns_when_blocks_dropped(self, fake_pages, tmp_path):
+        pdf = tmp_path / "p.pdf"
+        pdf.write_bytes(b"%PDF")
+        res = zmod.generate_highlight_guide(
+            HighlightGuideRequest(pdf=pdf, output_path=tmp_path / "hl.md"), llm=FakeLLM(self.OUT)
+        )
+        assert any("4 個候選區塊，只解析出 3 段" in w for w in res.warnings)
+
+
 class TestCrossPageCaptionAndRunningHead:
     """實測回報（Beller-2025）：跨頁句被頁首與同字級斜體圖說切斷。"""
 
@@ -838,3 +880,94 @@ class TestCrossPageCaptionAndRunningHead:
         assert zmod._CAPTION_LABEL.match("Fig. 3a:")
         assert zmod._CAPTION_LABEL.match("Table S1.")
         assert not zmod._CAPTION_LABEL.match("Figure 3 illustrates the design")
+
+
+class TestMalformedCandidateOutput:
+    """PR #5 實測：真實 Gemini 輸出的錯誤分隔線、標籤雜字、漏分隔線。"""
+
+    def test_misspelled_separator_splits(self):
+        out = ("===候選===\n原文：Across trials, the IPE shows a low error, RMSE = 15.86.\n類型：finding\n"
+               "理由：呈現實驗一的關鍵數據結果\n===Locate===\n原文：Physical inference is modeled as "
+               "Bayesian inference.\n類型：method\n理由：指出核心方法\n")
+        cands = zmod.parse_highlight_candidates(out)
+        assert len(cands) == 2
+        assert cands[0]["category"] == "finding" and "關鍵數據" in cands[0]["reason"]
+        assert cands[1]["category"] == "method"
+
+    def test_equals_only_line_not_separator(self):
+        out = "===候選===\n原文：Alpha beta gamma.\n======\n類型：claim\n"
+        assert zmod.parse_highlight_candidates(out) == [
+            {"quote": "Alpha beta gamma.", "category": "claim", "reason": ""}
+        ]
+
+    @pytest.mark.parametrize("label", ["原文D：", "原文N:", "原文Tht：", "Quote :"])
+    def test_label_with_stray_chars(self, label):
+        out = f"===候選===\n{label}Across all metrics the IPE is the top performing model.\n類型：finding\n"
+        assert zmod.parse_highlight_candidates(out)[0]["quote"] == (
+            "Across all metrics the IPE is the top performing model."
+        )
+
+    def test_repeated_field_starts_new_candidate(self):
+        out = ("===候選===\n原文：In stark contrast to openness of all kinds, products are closed.\n"
+               "類型：contrast\n理由：對比\n原文：Second quote that lost its separator.\n"
+               "類型：claim\n理由：主張\n")
+        cands = zmod.parse_highlight_candidates(out)
+        assert [c["quote"] for c in cands] == [
+            "In stark contrast to openness of all kinds, products are closed.",
+            "Second quote that lost its separator.",
+        ]
+        assert [c["category"] for c in cands] == ["contrast", "claim"]
+
+    def test_warns_when_block_split(self, fake_pages, tmp_path):
+        out = ("===候選===\n原文：Prior to the twentieth century, theories of knowledge were inherently "
+               "perceptual.\n類型：contrast\n原文：Perceptual symbols are modal and analogical.\n類型：claim\n")
+        pdf = tmp_path / "p.pdf"
+        pdf.write_bytes(b"%PDF")
+        res = zmod.generate_highlight_guide(
+            HighlightGuideRequest(pdf=pdf, output_path=tmp_path / "hl.md"), llm=FakeLLM(out)
+        )
+        assert len(res.candidates) == 2
+        assert any("拆出 2 段" in w for w in res.warnings)
+
+
+class TestSeparatorVariants:
+    """PR #5 第二輪：分隔線規則不可比 main 嚴格。"""
+
+    TWO = ("Prior to the twentieth century, theories of knowledge were inherently perceptual.",
+           "Perceptual symbols are modal and analogical.")
+
+    @pytest.mark.parametrize("fmt", [
+        "**===候選===**\n原文：{q}\n類型：claim\n理由：r\n",
+        "===候選=== {i}\n原文：{q}\n類型：claim\n理由：r\n",
+        "===候選=== 原文：{q}\n類型：claim\n理由：r\n",
+        "===候選 {i}===\n原文：{q}\n類型：claim\n理由：r\n",
+    ])
+    def test_loose_candidate_separators(self, fmt):
+        out = "".join(fmt.format(q=q, i=i) for i, q in enumerate(self.TWO, 1))
+        cands = zmod.parse_highlight_candidates(out)
+        assert [c["quote"] for c in cands] == list(self.TWO)
+        assert all(c["reason"] == "r" for c in cands)
+
+    def test_crlf(self):
+        out = "".join(f"===候選===\r\n原文：{q}\r\n類型：claim\r\n" for q in self.TWO)
+        out += "===Locate===\r\n原文：Third quote.\r\n"
+        assert [c["quote"] for c in zmod.parse_highlight_candidates(out)] == [*self.TWO, "Third quote."]
+
+    def test_prefix_noise_before_label(self):
+        out = f"===候選===\n原文：{self.TWO[0]}\nI類型：claim\n理由：r\n"
+        c = zmod.parse_highlight_candidates(out)[0]
+        assert c["quote"] == self.TWO[0] and c["category"] == "claim"
+
+    def test_end_marker_trailing_text_ignored(self):
+        out = f"===候選===\n原文：{self.TWO[0]}\n類型：claim\n理由：r\n===END===\n以上共 1 段，供參考。\n"
+        assert len(zmod.candidate_blocks(out)) == 1
+        assert len(zmod.parse_highlight_candidates(out)) == 1
+
+    def test_warns_missing_category(self, fake_pages, tmp_path):
+        out = f"===候選===\n原文：{self.TWO[0]}\n"
+        pdf = tmp_path / "p.pdf"
+        pdf.write_bytes(b"%PDF")
+        res = zmod.generate_highlight_guide(
+            HighlightGuideRequest(pdf=pdf, output_path=tmp_path / "hl.md"), llm=FakeLLM(out)
+        )
+        assert any("缺少類型或理由" in w for w in res.warnings)
