@@ -5,5 +5,5 @@
 - [x] 3. 回歸測試
 - [x] 4. 使用者本機實測（Gemini 只標第一段的輸出）— 2026-12-12，11 區塊全數解析
 - [x] 4a. 依實測補：寬鬆分隔線、標籤雜字、重複欄位拆段＋警告
-- [ ] 4b. 本機以同一批真實輸出重播驗證
-- [ ] 5. archive（在 add-zotero-reading-flow archive 之後）
+- [x] 4b. 本機以同一批真實輸出重播驗證
+- [x] 5. archive（在 add-zotero-reading-flow archive 之後）
