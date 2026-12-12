@@ -339,71 +339,194 @@ def find_gutter(words: List[Dict[str, Any]], width: float) -> Optional[float]:
 _SMALL_FONT_DELTA = 0.75
 _SMALL_FONT_MAX_SHARE = 0.3
 
+# 圖表標題：整行只有標籤（如「Figure 2」「Fig. 3a:」「Table S1.」）
+_CAPTION_LABEL = re.compile(r"^(?:Figure|Fig\.|Table)\s+[A-Z]?\d+[A-Za-z]?[.:]?$")
+_CAPTION_SPACING_RATIO = 1.3
+# 頁首頁尾：頁面頂端／底端這個比例內的行才列入候選
+_MARGIN_SHARE = 0.1
+
+PageMap = List[Tuple[int, int]]  # [(全文起始位置, 頁碼)]，依起始位置排序
+
 
 def _size_bucket(char: Dict[str, Any]) -> float:
     return round(float(char.get("size", 0)) * 2) / 2
 
 
-def region_text(region) -> str:
-    """抽取一個區域（整頁或單欄）的文字，旁文移到區域末尾。
+def _char_key(c: Dict[str, Any]) -> Tuple[float, float, str]:
+    return (round(float(c["x0"]), 2), round(float(c["top"]), 2), c.get("text", ""))
 
-    插在句子中間的圖說若照位置抽取，會把正文句子切斷（引文比對不到、候選出現殘句）。
-    以字級區分：比正文主字級小的字（圖說、註腳、頁首）另外抽出、接在正文後面，
-    兩者都保留，旁文裡的句子仍可比對。旁文占比過高時視為版面特殊，照原樣抽取。
-    """
-    chars = [c for c in region.chars if (c.get("text") or "").strip()]
-    plain = region.extract_text(x_tolerance=_X_TOLERANCE) or ""
+
+def _line_font(line: Dict[str, Any]) -> Tuple[str, float]:
+    chars = [c for c in line.get("chars", []) if (c.get("text") or "").strip()]
     if not chars:
-        return plain
-    sizes = Counter(_size_bucket(c) for c in chars)
-    body_size = sizes.most_common(1)[0][0]
-
-    def is_small(obj) -> bool:
-        return obj.get("object_type") == "char" and _size_bucket(obj) < body_size - _SMALL_FONT_DELTA
-
-    n_small = sum(1 for c in chars if is_small(c))
-    if n_small == 0 or n_small / len(chars) > _SMALL_FONT_MAX_SHARE:
-        return plain
-    main = region.filter(lambda o: not is_small(o)).extract_text(x_tolerance=_X_TOLERANCE) or ""
-    aside = region.filter(is_small).extract_text(x_tolerance=_X_TOLERANCE) or ""
-    return f"{main}\n{aside}" if aside.strip() else main
+        return ("", 0.0)
+    return Counter((c.get("fontname", ""), _size_bucket(c)) for c in chars).most_common(1)[0][0]
 
 
-def page_text(page) -> str:
-    """抽取單頁文字；雙欄頁先依欄間裁切，左欄再右欄，避免左右逐行交錯。"""
+def _text_lines(region) -> List[Dict[str, Any]]:
+    try:
+        return region.extract_text_lines(return_chars=True, x_tolerance=_X_TOLERANCE)
+    except Exception:  # 舊版 pdfplumber 或特殊頁面：不做行層級辨識
+        return []
+
+
+def caption_char_keys(region) -> set:
+    """圖表標題的字：標籤行，加上其後與第一行說明同字型同字級、行距一致的連續行。
+
+    標籤必須獨佔一行，避免把「Figure 3 illustrates …」開頭的正文當成圖說。
+    """
+    lines = _text_lines(region)
+    keys: set = set()
+    i = 0
+    while i < len(lines):
+        if not _CAPTION_LABEL.match((lines[i].get("text") or "").strip()):
+            i += 1
+            continue
+        block = [lines[i]]
+        j = i + 1
+        if j < len(lines):
+            font = _line_font(lines[j])
+            block.append(lines[j])
+            spacing = None
+            k = j + 1
+            while k < len(lines) and _line_font(lines[k]) == font:
+                gap = float(lines[k]["top"]) - float(lines[k - 1]["top"])
+                if spacing is None:
+                    spacing = gap
+                elif gap > _CAPTION_SPACING_RATIO * spacing:
+                    break
+                if gap <= 0:
+                    break
+                block.append(lines[k])
+                k += 1
+            j = k
+        for ln in block:
+            keys.update(_char_key(c) for c in ln.get("chars", []))
+        i = j
+    return keys
+
+
+def _margin_lines(page) -> List[Dict[str, Any]]:
+    """頁面最上與最下的一行（在頁緣 _MARGIN_SHARE 範圍內者）。"""
+    lines = _text_lines(page)
+    if not lines:
+        return []
+    h = float(page.height)
+    out = []
+    if float(lines[0]["top"]) < h * _MARGIN_SHARE:
+        out.append(lines[0])
+    if len(lines) > 1 and float(lines[-1]["bottom"]) > h * (1 - _MARGIN_SHARE):
+        out.append(lines[-1])
+    return out
+
+
+def _margin_signature(text: str) -> str:
+    return re.sub(r"\d+", "#", " ".join((text or "").split())).lower()
+
+
+def running_heads(pages) -> List[set]:
+    """跨頁重複的頁首頁尾（忽略頁碼數字）→ 每頁要移走的字。"""
+    per_page = [_margin_lines(p) for p in pages]
+    counts = Counter(
+        sig for lines in per_page for sig in {_margin_signature(ln.get("text")) for ln in lines} if sig
+    )
+    result = []
+    for lines in per_page:
+        keys: set = set()
+        for ln in lines:
+            if counts[_margin_signature(ln.get("text"))] >= 2:
+                keys.update(_char_key(c) for c in ln.get("chars", []))
+        result.append(keys)
+    return result
+
+
+def region_text(region, remove: Optional[set] = None) -> Tuple[str, str]:
+    """抽取一個區域（整頁或單欄），回傳 (正文, 旁文)。
+
+    旁文包括：頁首頁尾（remove）、圖表標題、比正文主字級小的字（圖內文字、註腳）。
+    插在句子中間的旁文若照位置抽取，會把正文句子切斷；分開後兩者都保留，旁文仍可比對。
+    小字占比過高時視為版面特殊，只移走頁首頁尾與圖表標題。
+    """
+    aside_keys = set(remove or ()) | caption_char_keys(region)
+    chars = [c for c in region.chars if (c.get("text") or "").strip()]
+    if not chars:
+        return region.extract_text(x_tolerance=_X_TOLERANCE) or "", ""
+    sizes = Counter(_size_bucket(c) for c in chars if _char_key(c) not in aside_keys)
+    body_size = sizes.most_common(1)[0][0] if sizes else None
+    small = {
+        _char_key(c) for c in chars
+        if body_size is not None and _size_bucket(c) < body_size - _SMALL_FONT_DELTA
+    }
+    if small and len(small) / len(chars) <= _SMALL_FONT_MAX_SHARE:
+        aside_keys |= small
+
+    if not aside_keys:
+        return region.extract_text(x_tolerance=_X_TOLERANCE) or "", ""
+
+    def is_aside(obj) -> bool:
+        return obj.get("object_type") == "char" and _char_key(obj) in aside_keys
+
+    main = region.filter(lambda o: not is_aside(o)).extract_text(x_tolerance=_X_TOLERANCE) or ""
+    aside = region.filter(is_aside).extract_text(x_tolerance=_X_TOLERANCE) or ""
+    return main, aside
+
+
+def page_text(page, remove: Optional[set] = None) -> Tuple[str, str]:
+    """抽取單頁 (正文, 旁文)；雙欄頁先依欄間裁切，左欄再右欄，避免左右逐行交錯。"""
     words = page.extract_words(x_tolerance=_X_TOLERANCE)
     gutter = find_gutter(words, float(page.width))
     if gutter is None:
-        return region_text(page)
+        return region_text(page, remove)
     x0, top, x1, bottom = page.bbox
-    left = region_text(page.crop((x0, top, x0 + gutter, bottom)))
-    right = region_text(page.crop((x0 + gutter, top, x1, bottom)))
-    return f"{left}\n{right}"
+    lm, la = region_text(page.crop((x0, top, x0 + gutter, bottom)), remove)
+    rm, ra = region_text(page.crop((x0 + gutter, top, x1, bottom)), remove)
+    return f"{lm}\n{rm}", "\n".join(t for t in (la, ra) if t.strip())
 
 
-def extract_pages(pdf_path: Path) -> Tuple[str, List[int]]:
-    """逐頁抽取 PDF 文字（雙欄頁依欄抽取），回傳 (全文, 各頁起始字元位置)；頁碼 = 索引 + 1。"""
+def extract_pages(pdf_path: Path) -> Tuple[str, PageMap]:
+    """逐頁抽取 PDF 文字，回傳 (全文, 頁碼區段表)。
+
+    全文 = 各頁正文依序相接，之後才是各頁旁文（頁首頁尾、圖表標題、小字）。
+    跨頁的句子因此不會被頁首或圖說切斷。頁碼區段表記錄每段文字的起點與所屬頁碼，
+    旁文雖排在全文末，仍對應回原頁。
+    """
     import pdfplumber
 
-    texts: List[str] = []
-    starts: List[int] = []
-    pos = 0
     try:
         with pdfplumber.open(str(pdf_path)) as pdf:
-            for page in pdf.pages:
-                t = page_text(page)
-                starts.append(pos)
-                texts.append(t)
-                pos += len(t) + 2  # "\n\n" 分隔
+            pages = list(pdf.pages)
+            heads = running_heads(pages)
+            parts = [page_text(p, heads[i]) for i, p in enumerate(pages)]
     except Exception as e:
         raise ExtractionError(f"PDF 抽取失敗：{e}", hint="請確認 PDF 未加密且非純掃描影像") from e
-    return "\n\n".join(texts), starts
+
+    chunks: List[str] = []
+    page_map: PageMap = []
+    pos = 0
+
+    def add(text: str, page_no: int):
+        nonlocal pos
+        page_map.append((pos, page_no))
+        chunks.append(text)
+        pos += len(text) + 2  # "\n\n" 分隔
+
+    for i, (main, _) in enumerate(parts, 1):
+        add(main, i)
+    for i, (_, aside) in enumerate(parts, 1):
+        if aside.strip():
+            add(aside, i)
+    return "\n\n".join(chunks), page_map
 
 
-def page_of(offset: int, page_starts: List[int]) -> Optional[int]:
-    if not page_starts:
+def page_of(offset: int, page_map) -> Optional[int]:
+    """全文位置 → 頁碼。page_map 為 [(起點, 頁碼)]；也接受舊式「各頁起點」整數列表。"""
+    if not page_map:
         return None
-    return bisect_right(page_starts, offset)  # 1-based
+    if isinstance(page_map[0], int):
+        return bisect_right(page_map, offset)  # 1-based
+    starts = [s for s, _ in page_map]
+    idx = bisect_right(starts, offset) - 1
+    return page_map[max(idx, 0)][1]
 
 
 _CAND_SPLIT = re.compile(r"===\s*(?:候選|CANDIDATE)\s*===", re.IGNORECASE)
@@ -486,7 +609,7 @@ def snap_span(text: str, start: int, end: int) -> Tuple[int, int]:
 
 
 def ground_candidates(
-    raw: List[Dict[str, str]], full_text: str, page_starts: List[int]
+    raw: List[Dict[str, str]], full_text: str, page_starts
 ) -> Tuple[List[HighlightCandidate], int, int]:
     """逐字比對候選段落：定位到者以原文 span 取代並標頁碼；定位不到者丟棄。
 
