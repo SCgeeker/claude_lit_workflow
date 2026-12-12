@@ -92,7 +92,8 @@ class SlideResult(BaseModel):
     model_used: Optional[str] = None
     preview: str = ""
     zotero_item_key: Optional[str] = None
-    zotero_note_key: Optional[str] = None  # zotero_note=True 時新建的子筆記 key
+    zotero_note_key: Optional[str] = None  # zotero_note=True 時寫入的子筆記 key
+    zotero_note_updated: bool = False      # True = 覆寫了上次生成、未被編輯的筆記
     warnings: List[str] = []
 
 
@@ -194,6 +195,7 @@ class HighlightGuideResult(BaseModel):
     provider_used: str
     zotero_item_key: Optional[str] = None
     zotero_note_key: Optional[str] = None
+    zotero_note_updated: bool = False
     warnings: List[str] = []
 
 

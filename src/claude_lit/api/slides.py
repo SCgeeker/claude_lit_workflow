@@ -162,12 +162,12 @@ def generate_slides(
         )
 
     # 6. 簡報摘要 → Zotero 子筆記
-    note_key = None
+    note_key, note_updated = None, False
     if request.zotero_note and zsrc is not None:
         from .zotero import save_slides_note
 
         emit(ProgressEvent(stage="zotero", message="正在把簡報摘要存成 Zotero 筆記..."))
-        note_key = save_slides_note(
+        note_key, note_updated = save_slides_note(
             zotero_client, zsrc.item_key, topic, slides, provider=used_provider
         )
 
@@ -184,5 +184,6 @@ def generate_slides(
         preview=llm_output[:500],
         zotero_item_key=zsrc.item_key if zsrc else None,
         zotero_note_key=note_key,
+        zotero_note_updated=note_updated,
         warnings=source.warnings,
     )

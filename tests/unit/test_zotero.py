@@ -124,11 +124,12 @@ def make_routes(**overrides):
 
 
 @pytest.fixture(autouse=True)
-def _no_zotero_env(monkeypatch):
-    """隔離本機 .env 的真金鑰（其他測試可能已把 .env 載入環境）。"""
+def _no_zotero_env(monkeypatch, tmp_path_factory):
+    """隔離本機 .env 的真金鑰（其他測試可能已把 .env 載入環境）與筆記狀態檔。"""
     for name in ("ZOTERO_LOCAL_URL", "ZOTERO_LOCAL_API_KEY", "ZOTERO_API_KEY",
                  "ZOTERO_LIBRARY_ID", "ZOTERO_DATA_DIR"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CLAUDE_LIT_STATE_DIR", str(tmp_path_factory.mktemp("state")))
 
 
 @pytest.fixture
@@ -185,7 +186,7 @@ class TestClient:
     def test_create_note_local_sends_key_and_server_id(self, client, session):
         key = client.create_child_note("ABCD1234", "<p>x</p>", ["t1"])
         assert key == "NOTE0001"
-        method, url, kw = session.calls[-1]
+        method, url, kw = next(c for c in reversed(session.calls) if c[0] == "POST")
         assert kw["headers"]["Zotero-API-Key"] == "LOCALKEY"
         assert kw["headers"]["Zotero-Server-ID"] == "SRV1"
         assert kw["json"][0]["parentItem"] == "ABCD1234"
@@ -366,7 +367,7 @@ class TestHighlightGuide:
             client=client, llm=FakeLLM(LLM_OUT),
         )
         assert res.zotero_note_key == "NOTE0001"
-        note = session.calls[-1][2]["json"][0]
+        note = next(c for c in reversed(session.calls) if c[0] == "POST")[2]["json"][0]
         assert note["tags"] == [{"tag": zmod.HIGHLIGHT_GUIDE_TAG}]
         assert "zotero://open-pdf/library/items/PDF00001?page=2" in note["note"]
 
@@ -439,7 +440,7 @@ class TestSlidesNote:
         assert captured["topic"] == "Perceptual symbol systems"
         assert res.zotero_note_key == "NOTE0001"
         assert res.zotero_item_key == "ABCD1234"
-        note = session.calls[-1][2]["json"][0]
+        note = next(c for c in reversed(session.calls) if c[0] == "POST")[2]["json"][0]
         assert note["tags"] == [{"tag": zmod.SUMMARY_TAG}]
         assert "<li>一</li>" in note["note"]
 
@@ -448,12 +449,14 @@ class TestSlidesNote:
 
 
 def _make_pdf(path: Path, lines_per_page):
-    """寫一份最小 PDF；lines_per_page 每頁為 [(x, y, text), ...]，Helvetica 9pt。"""
+    """寫一份最小 PDF；lines_per_page 每頁為 [(x, y, text[, size]), ...]，Helvetica，預設 9pt。"""
     objs = ["<< /Type /Catalog /Pages 2 0 R >>", None,
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
     kids = []
     for lines in lines_per_page:
-        ops = " ".join(f"BT /F1 9 Tf {x} {y} Td ({t}) Tj ET" for x, y, t in lines)
+        ops = " ".join(
+            f"BT /F1 {ln[3] if len(ln) > 3 else 9} Tf {ln[0]} {ln[1]} Td ({ln[2]}) Tj ET" for ln in lines
+        )
         objs.append(f"<< /Length {len(ops)} >>\nstream\n{ops}\nendstream")
         content = len(objs)
         objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {content} 0 R "
@@ -655,3 +658,111 @@ class TestNoteOrderAndMath:
         assert "<p><pre" not in out
         assert r'<pre class="math">$$P(h|d) = \frac{a}{b}$$</pre>' in out
         assert '<span class="math">$r = 0.99$</span>' in out
+
+
+class FakeNoteStore:
+    """在 FakeSession 上模擬子筆記的建立、讀取、PATCH 與版本號。"""
+
+    def __init__(self, session):
+        self.notes = {}
+        self.n = 0
+        api = f"{BASE}/api/users/0"
+        self.api = api
+        session.routes[("POST", f"{api}/items")] = self.create
+        session.routes[("GET", f"{api}/items/ABCD1234/children")] = self.children
+        self.session = session
+
+    def _register(self, key):
+        api = self.api
+        self.session.routes[("GET", f"{api}/items/{key}")] = lambda kw, k=key: FakeResp(200, _wrap(self.notes[k]))
+        self.session.routes[("PATCH", f"{api}/items/{key}")] = lambda kw, k=key: self.patch(k, kw)
+
+    def create(self, kw):
+        self.n += 1
+        key = f"NOTE000{self.n}"
+        item = dict(kw["json"][0], key=key, version=self.n * 10)
+        self.notes[key] = item
+        self._register(key)
+        return FakeResp(200, {"success": {"0": key}})
+
+    def children(self, kw):
+        if (kw.get("params") or {}).get("itemType") == "note":
+            return FakeResp(200, [_wrap(n) for n in self.notes.values()])
+        return FakeResp(200, [_wrap(ATT)])
+
+    def patch(self, key, kw):
+        if int(kw["headers"]["If-Unmodified-Since-Version"]) != self.notes[key]["version"]:
+            return FakeResp(412, {})
+        self.notes[key]["note"] = kw["json"]["note"]
+        self.notes[key]["version"] += 1
+        return FakeResp(204, None, text="")
+
+    def human_edit(self, key):
+        self.notes[key]["note"] += "<p>我的補充</p>"
+        self.notes[key]["version"] += 1
+
+
+class TestRegeneratedNotes:
+    def test_unedited_note_is_overwritten(self, client, session):
+        store = FakeNoteStore(session)
+        k1, up1 = zmod.upsert_generated_note(client, "ABCD1234", "<p>v1</p>", zmod.SUMMARY_TAG)
+        k2, up2 = zmod.upsert_generated_note(client, "ABCD1234", "<p>v2</p>", zmod.SUMMARY_TAG)
+        assert (up1, up2) == (False, True) and k1 == k2
+        assert len(store.notes) == 1 and store.notes[k1]["note"] == "<p>v2</p>"
+        # 連續第三次仍可覆寫（版本號已重新記錄）
+        assert zmod.upsert_generated_note(client, "ABCD1234", "<p>v3</p>", zmod.SUMMARY_TAG) == (k1, True)
+
+    def test_edited_note_is_kept_and_new_one_created(self, client, session):
+        store = FakeNoteStore(session)
+        k1, _ = zmod.upsert_generated_note(client, "ABCD1234", "<p>v1</p>", zmod.SUMMARY_TAG)
+        store.human_edit(k1)
+        k2, updated = zmod.upsert_generated_note(client, "ABCD1234", "<p>v2</p>", zmod.SUMMARY_TAG)
+        assert not updated and k2 != k1
+        assert "我的補充" in store.notes[k1]["note"]
+
+    def test_other_tag_or_unknown_note_untouched(self, client, session):
+        store = FakeNoteStore(session)
+        k1, _ = zmod.upsert_generated_note(client, "ABCD1234", "<p>guide</p>", zmod.HIGHLIGHT_GUIDE_TAG)
+        k2, updated = zmod.upsert_generated_note(client, "ABCD1234", "<p>sum</p>", zmod.SUMMARY_TAG)
+        assert not updated and k1 != k2 and store.notes[k1]["note"] == "<p>guide</p>"
+
+    def test_concurrent_edit_412_creates_new(self, client, session):
+        store = FakeNoteStore(session)
+        k1, _ = zmod.upsert_generated_note(client, "ABCD1234", "<p>v1</p>", zmod.SUMMARY_TAG)
+        # 讀到清單後、PATCH 前被人改：PATCH 回 412
+        session.routes[("PATCH", f"{store.api}/items/{k1}")] = lambda kw: FakeResp(412, {})
+        k2, updated = zmod.upsert_generated_note(client, "ABCD1234", "<p>v2</p>", zmod.SUMMARY_TAG)
+        assert not updated and k2 != k1
+
+
+class TestCaptionsMovedAside:
+    """實測回報：插在句子中間的圖說（小字）會切斷正文句子。"""
+
+    def _pdf(self, tmp_path):
+        body = _wrap_words(LEFT + RIGHT, 90)
+        lines, y = [], 740
+        for i, t in enumerate(body):
+            lines.append((50, y, t, 10))
+            y -= 14
+            if i == 1:  # 在第 2、3 行之間插入小字圖說
+                lines.append((50, y, "Figure 2. Mean reaction times by condition and group.", 7))
+                y -= 12
+        pdf = tmp_path / "caption.pdf"
+        _make_pdf(pdf, [lines])
+        return pdf, body
+
+    def test_body_sentence_continuous_and_caption_kept(self, tmp_path):
+        pdf, body = self._pdf(tmp_path)
+        text, _ = zmod.extract_pages(pdf)
+        flat = " ".join(text.split())
+        # 第 2、3 行原本被圖說隔開，現在正文連續
+        assert f"{body[1]} {body[2]}" in flat
+        # 圖說保留在頁尾，仍可比對
+        assert flat.rstrip().endswith("Mean reaction times by condition and group.")
+
+    def test_uniform_font_unchanged(self, tmp_path):
+        lines = [(50, 740 - i * 12, t) for i, t in enumerate(_wrap_words(LEFT, 90))]
+        pdf = tmp_path / "plain.pdf"
+        _make_pdf(pdf, [lines])
+        text, _ = zmod.extract_pages(pdf)
+        assert " ".join(text.split()) == " ".join(LEFT.split())

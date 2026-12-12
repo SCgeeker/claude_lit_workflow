@@ -294,7 +294,8 @@ def main():
         print(f"📄 輸出格式：{result.output_format}")
         print(f"🤖 使用LLM：{result.provider_used}")
         if result.zotero_note_key:
-            print(f"🗒️  Zotero 筆記：{result.zotero_note_key}（掛在書目 {result.zotero_item_key} 下）")
+            action = "覆寫上次未編輯的筆記" if result.zotero_note_updated else "新建筆記"
+            print(f"🗒️  Zotero 筆記：{result.zotero_note_key}（{action}，書目 {result.zotero_item_key}）")
 
         for warning in result.warnings:
             print(f"⚠️  {warning}")

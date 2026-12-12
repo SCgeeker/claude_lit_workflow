@@ -16,7 +16,7 @@ citekey 解析順序：item.citationKey（原生欄位）> Extra 的 `Citation K
 import os
 import re
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
@@ -264,6 +264,33 @@ class ZoteroClient:
     def can_write(self) -> bool:
         return bool(self.local_api_key or (self.web_api_key and self.library_id))
 
+    def _write_target(self) -> Tuple[Dict[str, str], str]:
+        """回傳寫入用的 (headers, items 端點)：local key 優先，其次 Web API。"""
+        if self.local_api_key:
+            headers = {"Zotero-API-Key": self.local_api_key, "Content-Type": "application/json"}
+            sid = self.server_id()
+            if sid:
+                headers["Zotero-Server-ID"] = sid
+            return headers, f"{self.api_root}/users/0/items"
+        if self.web_api_key and self.library_id:
+            headers = {"Zotero-API-Key": self.web_api_key, "Content-Type": "application/json"}
+            return headers, f"{WEB_API_URL}/users/{self.library_id}/items"
+        raise ZoteroClientError(
+            "沒有可寫入 Zotero 的金鑰",
+            hint="Zotero 10+：執行 `uv run zotero-lit auth` 取得 ZOTERO_LOCAL_API_KEY；"
+                 "或在 .env 設定 ZOTERO_API_KEY 與 ZOTERO_LIBRARY_ID（Web API）",
+        )
+
+    @staticmethod
+    def _check_write(resp: requests.Response, action: str) -> None:
+        if resp.status_code == 401:
+            raise ZoteroClientError(
+                "Zotero 拒絕寫入金鑰（401）",
+                hint="local key 若非「永遠允許」只能用一次；重跑 `uv run zotero-lit auth` 並選「永遠允許」",
+            )
+        if resp.status_code >= 400:
+            raise ZoteroClientError(f"{action}失敗（{resp.status_code}）：{resp.text[:200]}")
+
     def create_child_note(
         self, parent_key: str, html: str, tags: Optional[List[str]] = None
     ) -> str:
@@ -274,32 +301,9 @@ class ZoteroClient:
             "note": html,
             "tags": [{"tag": t} for t in (tags or [])],
         }]
-        if self.local_api_key:
-            headers = {
-                "Zotero-API-Key": self.local_api_key,
-                "Content-Type": "application/json",
-            }
-            sid = self.server_id()
-            if sid:
-                headers["Zotero-Server-ID"] = sid
-            url = f"{self.api_root}/users/0/items"
-        elif self.web_api_key and self.library_id:
-            headers = {"Zotero-API-Key": self.web_api_key, "Content-Type": "application/json"}
-            url = f"{WEB_API_URL}/users/{self.library_id}/items"
-        else:
-            raise ZoteroClientError(
-                "沒有可寫入 Zotero 的金鑰",
-                hint="Zotero 10+：執行 `uv run zotero-lit auth` 取得 ZOTERO_LOCAL_API_KEY；"
-                     "或在 .env 設定 ZOTERO_API_KEY 與 ZOTERO_LIBRARY_ID（Web API）",
-            )
+        headers, url = self._write_target()
         resp = self._request("POST", url, json=payload, headers=headers)
-        if resp.status_code == 401:
-            raise ZoteroClientError(
-                "Zotero 拒絕寫入金鑰（401）",
-                hint="local key 若非「永遠允許」只能用一次；重跑 `uv run zotero-lit auth` 並選「永遠允許」",
-            )
-        if resp.status_code >= 400:
-            raise ZoteroClientError(f"建立 Zotero 筆記失敗（{resp.status_code}）：{resp.text[:200]}")
+        self._check_write(resp, "建立 Zotero 筆記")
         body = resp.json()
         success = body.get("success") or {}
         if "0" in success:
@@ -308,6 +312,16 @@ class ZoteroClient:
         if "0" in successful:
             return successful["0"].get("key") or successful["0"].get("data", {}).get("key")
         raise ZoteroClientError(f"Zotero 未回報新筆記 key：{str(body.get('failed'))[:200]}")
+
+    def update_note(self, note_key: str, html: str, version: int) -> bool:
+        """以 PATCH 更新筆記內容；版本已變（有人改過）時回 False，不覆寫。"""
+        headers, url = self._write_target()
+        headers = {**headers, "If-Unmodified-Since-Version": str(version)}
+        resp = self._request("PATCH", f"{url}/{note_key}", json={"note": html}, headers=headers)
+        if resp.status_code == 412:
+            return False
+        self._check_write(resp, "更新 Zotero 筆記")
+        return True
 
     def authorize(self, app_name: str = "claude-lit-workflow") -> Dict[str, Any]:
         """向 Zotero 10+ 申請 local API 寫入金鑰（Zotero 會跳出確認視窗）。"""

@@ -12,9 +12,12 @@
 """
 
 import html
+import json
 import logging
+import os
 import re
 from bisect import bisect_right
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -225,12 +228,71 @@ def slides_to_note_html(title: str, slides: List[Dict[str, str]], *, provider: s
     return "\n".join(parts)
 
 
+# ── 生成筆記的重跑：沒被人改過才覆寫 ─────────────────────────────────────────
+
+
+def _note_state_path() -> Path:
+    base = os.getenv("CLAUDE_LIT_STATE_DIR")
+    return (Path(base) if base else Path.home() / ".claude_lit") / "zotero_notes.json"
+
+
+def _load_note_state() -> Dict[str, Any]:
+    path = _note_state_path()
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_note_state(state: Dict[str, Any]) -> None:
+    path = _note_state_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as e:  # 記錄失敗只影響下次能否覆寫，不中斷
+        logger.warning("無法寫入筆記狀態檔 %s：%s", path, e)
+
+
+def upsert_generated_note(
+    client: ZoteroClient, item_key: str, note_html: str, tag: str
+) -> Tuple[str, bool]:
+    """寫入工具生成的筆記；回傳 (筆記 key, 是否為覆寫)。
+
+    本工具上次寫入的同類筆記（同書目、同標籤）若版本號仍與當時相同，表示沒被人改過，
+    就直接覆寫；改過、找不到紀錄或 Zotero 拒絕（412）時一律另建新筆記，不動人改過的內容。
+    寫入後的版本號記在 ~/.claude_lit/zotero_notes.json（可用 CLAUDE_LIT_STATE_DIR 改位置）。
+    """
+    state = _load_note_state()
+    notes = _zotero_call(client.children, item_key, item_type="note")
+    for note in notes:
+        rec = state.get(note.get("key", ""))
+        tags = {t.get("tag") for t in note.get("tags") or []}
+        if not rec or tag not in tags or rec.get("tag") != tag:
+            continue
+        if note.get("version") != rec.get("version"):
+            continue  # 人改過
+        if _zotero_call(client.update_note, note["key"], note_html, note["version"]):
+            key, updated = note["key"], True
+            break
+    else:
+        key = _zotero_call(client.create_child_note, item_key, note_html, [tag])
+        updated = False
+    try:
+        version = _zotero_call(client.get_item, key).get("version")
+    except ZoteroError:
+        version = None
+    if version is not None:
+        state[key] = {"parent": item_key, "tag": tag, "version": version}
+        _save_note_state(state)
+    return key, updated
+
+
 def save_slides_note(
     client: ZoteroClient, item_key: str, title: str, slides: List[Dict[str, str]],
     *, provider: str = "",
-) -> str:
+) -> Tuple[str, bool]:
     note_html = slides_to_note_html(title, slides, provider=provider)
-    return _zotero_call(client.create_child_note, item_key, note_html, [SUMMARY_TAG])
+    return upsert_generated_note(client, item_key, note_html, SUMMARY_TAG)
 
 
 # ── 1b：畫線候選提示 ──────────────────────────────────────────────────────────
@@ -273,15 +335,49 @@ def find_gutter(words: List[Dict[str, Any]], width: float) -> Optional[float]:
     return best_x
 
 
+# 比正文字級小這麼多（pt）的字視為圖說、註腳、頁首等「旁文」
+_SMALL_FONT_DELTA = 0.75
+_SMALL_FONT_MAX_SHARE = 0.3
+
+
+def _size_bucket(char: Dict[str, Any]) -> float:
+    return round(float(char.get("size", 0)) * 2) / 2
+
+
+def region_text(region) -> str:
+    """抽取一個區域（整頁或單欄）的文字，旁文移到區域末尾。
+
+    插在句子中間的圖說若照位置抽取，會把正文句子切斷（引文比對不到、候選出現殘句）。
+    以字級區分：比正文主字級小的字（圖說、註腳、頁首）另外抽出、接在正文後面，
+    兩者都保留，旁文裡的句子仍可比對。旁文占比過高時視為版面特殊，照原樣抽取。
+    """
+    chars = [c for c in region.chars if (c.get("text") or "").strip()]
+    plain = region.extract_text(x_tolerance=_X_TOLERANCE) or ""
+    if not chars:
+        return plain
+    sizes = Counter(_size_bucket(c) for c in chars)
+    body_size = sizes.most_common(1)[0][0]
+
+    def is_small(obj) -> bool:
+        return obj.get("object_type") == "char" and _size_bucket(obj) < body_size - _SMALL_FONT_DELTA
+
+    n_small = sum(1 for c in chars if is_small(c))
+    if n_small == 0 or n_small / len(chars) > _SMALL_FONT_MAX_SHARE:
+        return plain
+    main = region.filter(lambda o: not is_small(o)).extract_text(x_tolerance=_X_TOLERANCE) or ""
+    aside = region.filter(is_small).extract_text(x_tolerance=_X_TOLERANCE) or ""
+    return f"{main}\n{aside}" if aside.strip() else main
+
+
 def page_text(page) -> str:
     """抽取單頁文字；雙欄頁先依欄間裁切，左欄再右欄，避免左右逐行交錯。"""
     words = page.extract_words(x_tolerance=_X_TOLERANCE)
     gutter = find_gutter(words, float(page.width))
     if gutter is None:
-        return page.extract_text(x_tolerance=_X_TOLERANCE) or ""
+        return region_text(page)
     x0, top, x1, bottom = page.bbox
-    left = page.crop((x0, top, x0 + gutter, bottom)).extract_text(x_tolerance=_X_TOLERANCE) or ""
-    right = page.crop((x0 + gutter, top, x1, bottom)).extract_text(x_tolerance=_X_TOLERANCE) or ""
+    left = region_text(page.crop((x0, top, x0 + gutter, bottom)))
+    right = region_text(page.crop((x0 + gutter, top, x1, bottom)))
     return f"{left}\n{right}"
 
 
@@ -567,13 +663,12 @@ def generate_highlight_guide(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(highlight_guide_markdown(title, cands), encoding="utf-8")
 
-    note_key = None
+    note_key, note_updated = None, False
     if request.zotero_note and src is not None:
         emit(ProgressEvent(stage="zotero", message="正在存成 Zotero 筆記..."))
         att_key = src.attachments[0]["key"] if src.attachments else None
-        note_key = _zotero_call(
-            client.create_child_note, src.item_key,
-            highlight_guide_html(title, cands, att_key), [HIGHLIGHT_GUIDE_TAG],
+        note_key, note_updated = upsert_generated_note(
+            client, src.item_key, highlight_guide_html(title, cands, att_key), HIGHLIGHT_GUIDE_TAG,
         )
 
     return HighlightGuideResult(
@@ -584,6 +679,7 @@ def generate_highlight_guide(
         provider_used=used_provider,
         zotero_item_key=src.item_key if src else None,
         zotero_note_key=note_key,
+        zotero_note_updated=note_updated,
         warnings=warnings,
     )
 

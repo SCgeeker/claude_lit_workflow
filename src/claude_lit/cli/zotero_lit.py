@@ -83,7 +83,8 @@ def cmd_highlights(args) -> int:
     print(f"\n✅ 畫線候選 {len(result.candidates)} 段（丟棄 {result.erased} 段定位不到原文的候選）")
     print(f"📄 {result.output_file}")
     if result.zotero_note_key:
-        print(f"🗒️  已存成 Zotero 筆記 {result.zotero_note_key}，可在 reader 側欄對照")
+        action = "覆寫上次未編輯的筆記" if result.zotero_note_updated else "新建筆記"
+        print(f"🗒️  Zotero 筆記 {result.zotero_note_key}（{action}），可在 reader 側欄對照")
     for w in result.warnings:
         print(f"⚠️  {w}")
     return 0
