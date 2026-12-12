@@ -880,3 +880,51 @@ class TestCrossPageCaptionAndRunningHead:
         assert zmod._CAPTION_LABEL.match("Fig. 3a:")
         assert zmod._CAPTION_LABEL.match("Table S1.")
         assert not zmod._CAPTION_LABEL.match("Figure 3 illustrates the design")
+
+
+class TestMalformedCandidateOutput:
+    """PR #5 實測：真實 Gemini 輸出的錯誤分隔線、標籤雜字、漏分隔線。"""
+
+    def test_misspelled_separator_splits(self):
+        out = ("===候選===\n原文：Across trials, the IPE shows a low error, RMSE = 15.86.\n類型：finding\n"
+               "理由：呈現實驗一的關鍵數據結果\n===Locate===\n原文：Physical inference is modeled as "
+               "Bayesian inference.\n類型：method\n理由：指出核心方法\n")
+        cands = zmod.parse_highlight_candidates(out)
+        assert len(cands) == 2
+        assert cands[0]["category"] == "finding" and "關鍵數據" in cands[0]["reason"]
+        assert cands[1]["category"] == "method"
+
+    def test_equals_only_line_not_separator(self):
+        out = "===候選===\n原文：Alpha beta gamma.\n======\n類型：claim\n"
+        assert zmod.parse_highlight_candidates(out) == [
+            {"quote": "Alpha beta gamma.", "category": "claim", "reason": ""}
+        ]
+
+    @pytest.mark.parametrize("label", ["原文D：", "原文N:", "原文Tht：", "Quote :"])
+    def test_label_with_stray_chars(self, label):
+        out = f"===候選===\n{label}Across all metrics the IPE is the top performing model.\n類型：finding\n"
+        assert zmod.parse_highlight_candidates(out)[0]["quote"] == (
+            "Across all metrics the IPE is the top performing model."
+        )
+
+    def test_repeated_field_starts_new_candidate(self):
+        out = ("===候選===\n原文：In stark contrast to openness of all kinds, products are closed.\n"
+               "類型：contrast\n理由：對比\n原文：Second quote that lost its separator.\n"
+               "類型：claim\n理由：主張\n")
+        cands = zmod.parse_highlight_candidates(out)
+        assert [c["quote"] for c in cands] == [
+            "In stark contrast to openness of all kinds, products are closed.",
+            "Second quote that lost its separator.",
+        ]
+        assert [c["category"] for c in cands] == ["contrast", "claim"]
+
+    def test_warns_when_block_split(self, fake_pages, tmp_path):
+        out = ("===候選===\n原文：Prior to the twentieth century, theories of knowledge were inherently "
+               "perceptual.\n類型：contrast\n原文：Perceptual symbols are modal and analogical.\n類型：claim\n")
+        pdf = tmp_path / "p.pdf"
+        pdf.write_bytes(b"%PDF")
+        res = zmod.generate_highlight_guide(
+            HighlightGuideRequest(pdf=pdf, output_path=tmp_path / "hl.md"), llm=FakeLLM(out)
+        )
+        assert len(res.candidates) == 2
+        assert any("拆出 2 段" in w for w in res.warnings)
