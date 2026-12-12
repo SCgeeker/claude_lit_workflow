@@ -152,8 +152,37 @@ _BULLET_PAT = re.compile(r"^\s*(?:[•\-\*·]|\d+[.)])\s+")
 _BOLD_PAT = re.compile(r"\*\*(.+?)\*\*")
 
 
+# LaTeX：$$...$$（區塊）與 $...$（行內）。行內需含 LaTeX 特徵或為單一字母，避免誤吃金額
+_DISPLAY_MATH = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
+_INLINE_MATH = re.compile(r"(?<![\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)")
+_LATEX_HINT = re.compile(r"[\\^_{}]|^[A-Za-z]$")
+
+
 def _inline(text: str) -> str:
-    return _BOLD_PAT.sub(r"<strong>\1</strong>", html.escape(text.strip()))
+    """純文字 → 筆記 HTML：跳脫、粗體，LaTeX 轉成 Zotero 筆記的數學節點。
+
+    Zotero 筆記以 <span class="math">$…$</span>（行內）與 <pre class="math">$$…$$</pre>（區塊）
+    儲存數學式，寫入後即渲染，不必在 Zotero 內手動轉換。
+    """
+    maths: List[str] = []
+
+    def stash(markup: str) -> str:
+        maths.append(markup)
+        return f"\x00{len(maths) - 1}\x00"
+
+    def display(m):
+        return stash(f'<pre class="math">$${html.escape(m.group(1).strip())}$$</pre>')
+
+    def inline(m):
+        body = m.group(1)
+        if not _LATEX_HINT.search(body):
+            return m.group(0)
+        return stash(f'<span class="math">${html.escape(body)}$</span>')
+
+    text = _DISPLAY_MATH.sub(display, text.strip())
+    text = _INLINE_MATH.sub(inline, text)
+    out = _BOLD_PAT.sub(r"<strong>\1</strong>", html.escape(text))
+    return re.sub("\x00(\\d+)\x00", lambda m: maths[int(m.group(1))], out)
 
 
 def slides_to_note_html(title: str, slides: List[Dict[str, str]], *, provider: str = "") -> str:
@@ -386,12 +415,18 @@ def ground_candidates(
     return [c for _, c in kept], erased, flagged
 
 
+_GUIDE_DISCLAIMER = (
+    "只有引文經過逐字比對 PDF；類型標記與理由是 AI 產出、未經核對，請對照原文判斷。"
+    "畫不畫由你決定。"
+)
+
+
 def highlight_guide_markdown(title: str, cands: List[HighlightCandidate]) -> str:
     lines = [
         f"# 畫線候選：{title}",
         "",
-        f"> claude-lit 生成 · {datetime.now():%Y-%m-%d}。每段都已逐字比對 PDF；"
-        "閱讀時參考，畫不畫由你決定。頁碼為 PDF 檔案頁序，可能與期刊頁碼不同。",
+        f"> claude-lit 生成 · {datetime.now():%Y-%m-%d}。{_GUIDE_DISCLAIMER}"
+        "頁碼為 PDF 檔案頁序，可能與期刊頁碼不同。",
     ]
     current_page = object()
     for c in cands:
@@ -409,8 +444,7 @@ def highlight_guide_html(
 ) -> str:
     parts = [
         f"<h1>畫線候選：{html.escape(title)}</h1>",
-        f"<p><em>claude-lit 生成 · {datetime.now():%Y-%m-%d}。每段都已逐字比對 PDF；"
-        "閱讀時參考，畫不畫由你決定。</em></p>",
+        f"<p><em>claude-lit 生成 · {datetime.now():%Y-%m-%d}。{_GUIDE_DISCLAIMER}</em></p>",
         "<ul>",
     ]
     for c in cands:

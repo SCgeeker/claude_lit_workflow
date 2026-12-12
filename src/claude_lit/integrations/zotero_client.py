@@ -84,10 +84,14 @@ class ZoteroClient:
         session: Optional[requests.Session] = None,
         timeout: float = 15.0,
     ):
-        self.local_url = (local_url or os.getenv("ZOTERO_LOCAL_URL") or DEFAULT_LOCAL_URL).rstrip("/")
-        self.local_api_key = local_api_key or os.getenv("ZOTERO_LOCAL_API_KEY")
-        self.web_api_key = web_api_key or os.getenv("ZOTERO_API_KEY")
-        self.library_id = library_id or os.getenv("ZOTERO_LIBRARY_ID")
+        # 只有參數為 None 才讀環境變數；明確傳入空字串代表「不用這把金鑰」
+        def _arg_or_env(value, env):
+            return os.getenv(env) if value is None else value
+
+        self.local_url = (_arg_or_env(local_url, "ZOTERO_LOCAL_URL") or DEFAULT_LOCAL_URL).rstrip("/")
+        self.local_api_key = _arg_or_env(local_api_key, "ZOTERO_LOCAL_API_KEY")
+        self.web_api_key = _arg_or_env(web_api_key, "ZOTERO_API_KEY")
+        self.library_id = _arg_or_env(library_id, "ZOTERO_LIBRARY_ID")
         if session is None:
             self.session = requests.Session()
             self.session.trust_env = False  # 本機連線不走系統 proxy

@@ -123,6 +123,14 @@ def make_routes(**overrides):
     return routes
 
 
+@pytest.fixture(autouse=True)
+def _no_zotero_env(monkeypatch):
+    """隔離本機 .env 的真金鑰（其他測試可能已把 .env 載入環境）。"""
+    for name in ("ZOTERO_LOCAL_URL", "ZOTERO_LOCAL_API_KEY", "ZOTERO_API_KEY",
+                 "ZOTERO_LIBRARY_ID", "ZOTERO_DATA_DIR"):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def session():
     return FakeSession(make_routes())
@@ -611,3 +619,26 @@ class TestSnapSpanAbbreviations:
         text = "values were 2.5 s. and" + self.TAIL
         s0, s1 = zmod.snap_span(text, 0, len(text))
         assert text[s0:s1] == text
+
+
+class TestEnvIsolation:
+    def test_explicit_empty_key_ignores_env(self, monkeypatch, session):
+        monkeypatch.setenv("ZOTERO_LOCAL_API_KEY", "REALKEY")
+        c = ZoteroClient(local_url=BASE, local_api_key="", session=session)
+        assert c.local_api_key == ""
+        assert ZoteroClient(local_url=BASE, session=session).local_api_key == "REALKEY"
+
+
+class TestNoteMathAndDisclaimer:
+    def test_latex_becomes_zotero_math_nodes(self):
+        out = zmod._inline(r"效果量 $\sigma^2$ 與 $x$ 有關；售價 $5 和 $10；$$\frac{a}{b}$$")
+        assert r'<span class="math">$\sigma^2$</span>' in out
+        assert '<span class="math">$x$</span>' in out
+        assert r'<pre class="math">$$\frac{a}{b}$$</pre>' in out
+        assert "售價 $5 和 $10" in out  # 金額不轉
+
+    def test_guide_disclaimer_says_only_quotes_verified(self):
+        cands = [zmod.HighlightCandidate(quote="q", page=1, category="claim", reason="r")]
+        for out in (zmod.highlight_guide_markdown("T", cands), zmod.highlight_guide_html("T", cands, "PDF00001")):
+            assert "只有引文經過逐字比對" in out and "AI 產出" in out
+            assert "每段都已逐字比對" not in out
