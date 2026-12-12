@@ -79,3 +79,10 @@ MCP `generate_zettel` tool 的 inputSchema MUST 新增選填布林參數 `ground
 - **WHEN** client 呼叫 `generate_zettel` 帶 `ground=false`
 - **THEN** 核心 API 收到的 `ZettelRequest.ground` 為 False
 
+### Requirement: Zotero tools
+MCP server MUST 提供 `zotero_highlight_guide` 與 `zotero_annotation_cards` tools，`generate_slides` MUST 接受選填 `zotero_item`、`zotero_note`。tools 僅透傳至核心 API。
+
+#### Scenario: tool 列表
+- **WHEN** client 列出 tools
+- **THEN** 含 `zotero_highlight_guide` 與 `zotero_annotation_cards`
+
