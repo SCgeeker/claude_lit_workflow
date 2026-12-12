@@ -449,18 +449,24 @@ class TestSlidesNote:
 
 
 def _make_pdf(path: Path, lines_per_page):
-    """寫一份最小 PDF；lines_per_page 每頁為 [(x, y, text[, size]), ...]，Helvetica，預設 9pt。"""
+    """寫一份最小 PDF；lines_per_page 每頁為 [(x, y, text[, size[, font]]), ...]。
+
+    font：F1 Helvetica（預設）、F2 Helvetica-Bold、F3 Helvetica-Oblique；size 預設 9pt。
+    """
     objs = ["<< /Type /Catalog /Pages 2 0 R >>", None,
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique >>"]
     kids = []
     for lines in lines_per_page:
         ops = " ".join(
-            f"BT /F1 {ln[3] if len(ln) > 3 else 9} Tf {ln[0]} {ln[1]} Td ({ln[2]}) Tj ET" for ln in lines
+            f"BT /{ln[4] if len(ln) > 4 else 'F1'} {ln[3] if len(ln) > 3 else 9} Tf "
+            f"{ln[0]} {ln[1]} Td ({ln[2]}) Tj ET" for ln in lines
         )
         objs.append(f"<< /Length {len(ops)} >>\nstream\n{ops}\nendstream")
         content = len(objs)
         objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {content} 0 R "
-                    "/Resources << /Font << /F1 3 0 R >> >> >>")
+                    "/Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> >>")
         kids.append(f"{len(objs)} 0 R")
     objs[1] = f"<< /Type /Pages /Kids [{' '.join(kids)}] /Count {len(kids)} >>"
     out, offsets = b"%PDF-1.4\n", []
@@ -766,3 +772,69 @@ class TestCaptionsMovedAside:
         _make_pdf(pdf, [lines])
         text, _ = zmod.extract_pages(pdf)
         assert " ".join(text.split()) == " ".join(LEFT.split())
+
+
+class TestCrossPageCaptionAndRunningHead:
+    """實測回報（Beller-2025）：跨頁句被頁首與同字級斜體圖說切斷。"""
+
+    BODY1 = [
+        "Intuitive physics engines simulate how objects move and collide in scenes.",
+        "Figure 3 illustrates the design of the two experiments reported here.",
+        "Across both experiments the simulation model was compared with people.",
+        "In every condition we tested, the model consistently",
+    ]
+    BODY2 = [
+        "matches the fine-grained structure of human judgments about stability.",
+        "This agreement holds even when scenes contain many interacting objects.",
+        "We therefore treat simulation as a plausible account of physical reasoning.",
+    ]
+    CAPTION = [
+        "Model predictions plotted against participant judgments for all",
+        "towers. The IPE correlates strongly with participants' predictions.",
+    ]
+
+    def _pdf(self, tmp_path):
+        size = 11
+        p1 = [(50, 770, "Running Head: Physical Reasoning 1", size)]
+        p1 += [(50, 700 - i * 24, f"Filler sentence number {i} keeps the page realistic.", size)
+               for i in range(6)]
+        p1 += [(50, 400 - i * 24, t, size) for i, t in enumerate(self.BODY1)]  # 頁底接到下一頁
+        p2 = [(50, 770, "Running Head: Physical Reasoning 2", size)]
+        p2 += [(50, 730, "Figure 2", size, "F2")]
+        p2 += [(50, 716 - i * 14, t, size, "F3") for i, t in enumerate(self.CAPTION)]
+        p2 += [(50, 640 - i * 24, t, size) for i, t in enumerate(self.BODY2)]
+        p2 += [(50, 300 - i * 24, f"Closing sentence number {i} keeps the page realistic.", size)
+               for i in range(6)]
+        pdf = tmp_path / "cross_page.pdf"
+        _make_pdf(pdf, [p1, p2])
+        return pdf
+
+    def test_cross_page_sentence_exact_on_page_1(self, tmp_path):
+        out = ("===候選===\n原文：In every condition we tested, the model consistently matches the "
+               "fine-grained structure of human judgments about stability.\n類型：finding\n理由：x\n")
+        res = zmod.generate_highlight_guide(
+            HighlightGuideRequest(pdf=self._pdf(tmp_path), output_path=tmp_path / "hl.md"),
+            llm=FakeLLM(out),
+        )
+        assert res.erased == 0
+        c = res.candidates[0]
+        assert c.verdict == "EXACT" and c.page == 1
+        assert c.quote.startswith("In every condition")
+
+    def test_caption_and_head_moved_aside_but_kept(self, tmp_path):
+        text, page_map = zmod.extract_pages(self._pdf(tmp_path))
+        flat = " ".join(text.split())
+        assert "the model consistently matches the fine-grained" in flat
+        # 正文以「Figure 3 illustrates」開頭的行不被當成圖說
+        assert "Figure 3 illustrates the design" in flat.split("Closing sentence number 5")[0]
+        # 圖說與頁首仍在（全文末），頁碼對應回第 2 頁
+        idx = text.index("The IPE correlates strongly")
+        assert idx > text.index("Closing sentence number 5")
+        assert zmod.page_of(idx, page_map) == 2
+        assert zmod.page_of(text.index("Running Head: Physical Reasoning 2"), page_map) == 2
+
+    def test_caption_label_must_be_alone(self):
+        assert zmod._CAPTION_LABEL.match("Figure 2")
+        assert zmod._CAPTION_LABEL.match("Fig. 3a:")
+        assert zmod._CAPTION_LABEL.match("Table S1.")
+        assert not zmod._CAPTION_LABEL.match("Figure 3 illustrates the design")
