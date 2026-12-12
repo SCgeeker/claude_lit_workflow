@@ -766,3 +766,45 @@ class TestCaptionsMovedAside:
         _make_pdf(pdf, [lines])
         text, _ = zmod.extract_pages(pdf)
         assert " ".join(text.split()) == " ".join(LEFT.split())
+
+
+class TestUnlabeledCandidates:
+    """實測回報：模型只在第一段寫「原文：」，其餘區塊直接寫引文，舊解析器靜默丟段。"""
+
+    OUT = """===候選===
+原文：Prior to the twentieth century, theories of knowledge were inherently perceptual.
+類型：contrast
+理由：歷史背景
+===候選===
+A perceptual theory of knowledge can implement a fully
+functional conceptual system.
+類型：claim
+理由：全文主張
+===候選===
+"Perceptual symbols are modal and analogical."
+===候選===
+類型：claim
+理由：只有標籤沒有原文
+"""
+
+    def test_unlabeled_text_before_first_field_is_quote(self):
+        cands = zmod.parse_highlight_candidates(self.OUT)
+        assert [c["quote"] for c in cands] == [
+            "Prior to the twentieth century, theories of knowledge were inherently perceptual.",
+            "A perceptual theory of knowledge can implement a fully functional conceptual system.",
+            "Perceptual symbols are modal and analogical.",
+        ]
+        assert cands[1]["category"] == "claim" and cands[1]["reason"] == "全文主張"
+        assert len(zmod.candidate_blocks(self.OUT)) == 4
+
+    def test_labeled_quote_wins_over_preamble(self):
+        out = "===候選===\n以下是第一段：\n原文：Perceptual symbols are modal.\n類型：claim\n"
+        assert zmod.parse_highlight_candidates(out)[0]["quote"] == "Perceptual symbols are modal."
+
+    def test_warns_when_blocks_dropped(self, fake_pages, tmp_path):
+        pdf = tmp_path / "p.pdf"
+        pdf.write_bytes(b"%PDF")
+        res = zmod.generate_highlight_guide(
+            HighlightGuideRequest(pdf=pdf, output_path=tmp_path / "hl.md"), llm=FakeLLM(self.OUT)
+        )
+        assert any("4 個候選區塊，只解析出 3 段" in w for w in res.warnings)

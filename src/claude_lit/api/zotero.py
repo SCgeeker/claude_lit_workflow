@@ -414,11 +414,21 @@ _FIELD_PATS = {
 }
 
 
+def candidate_blocks(llm_output: str) -> List[str]:
+    """切出 ===候選=== 區塊（去掉空白區塊）。"""
+    return [b for b in _CAND_SPLIT.split(llm_output)[1:] if b.strip()]
+
+
 def parse_highlight_candidates(llm_output: str) -> List[Dict[str, str]]:
-    """解析 ===候選=== 區塊；欄位可跨行（續行併入上一欄）。"""
+    """解析 ===候選=== 區塊；欄位可跨行（續行併入上一欄）。
+
+    模型有時只在第一段寫「原文：」，之後的區塊直接寫引文：區塊中第一個欄位標籤之前的
+    無標籤文字，在沒有「原文」欄時視為原文。
+    """
     out = []
-    for block in _CAND_SPLIT.split(llm_output)[1:]:
+    for block in candidate_blocks(llm_output):
         fields: Dict[str, str] = {}
+        preamble: List[str] = []
         current = None
         for line in block.splitlines():
             matched = False
@@ -429,8 +439,14 @@ def parse_highlight_candidates(llm_output: str) -> List[Dict[str, str]]:
                     fields[name] = m.group(1).strip()
                     matched = True
                     break
-            if not matched and current and line.strip():
+            if matched or not line.strip():
+                continue
+            if current:
                 fields[current] = (fields[current] + " " + line.strip()).strip()
+            else:
+                preamble.append(line.strip())
+        if not fields.get("quote") and preamble:
+            fields["quote"] = " ".join(preamble)
         quote = fields.get("quote", "").strip().strip("「」\"“”")
         if quote:
             out.append({
@@ -635,9 +651,16 @@ def generate_highlight_guide(
 
     emit(ProgressEvent(stage="parse", message="正在解析候選段落..."))
     raw = parse_highlight_candidates(llm_output)
+    n_blocks = len(candidate_blocks(llm_output))
     if not raw:
         logger.info("LLM 原始輸出（前 800 字元）：%s", llm_output[:800])
-        raise LLMGenerationError("無法解析候選段落（輸出不含 ===候選=== 區塊）", hint="請更換模型後重試")
+        raise LLMGenerationError(
+            f"無法解析候選段落（{n_blocks} 個 ===候選=== 區塊都沒有可辨識的原文）",
+            hint="請更換模型後重試",
+        )
+    if len(raw) < n_blocks:
+        logger.info("LLM 原始輸出（前 800 字元）：%s", llm_output[:800])
+        warnings.append(f"模型輸出 {n_blocks} 個候選區塊，只解析出 {len(raw)} 段；其餘格式無法辨識，已略過")
 
     emit(ProgressEvent(stage="ground", message="正在逐字比對原文..."))
     cands, erased, flagged = ground_candidates(raw, full_text, page_starts)
