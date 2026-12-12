@@ -40,6 +40,10 @@
 - **WHEN** 封面之後的第 2 頁是平台的使用條款頁
 - **THEN** 該頁同樣排除，論文頁碼不變
 
+#### Scenario: 旋轉大字浮水印與正文行首重疊
+- **WHEN** 頁緣的旋轉大字浮水印範圍與正文行首重疊
+- **THEN** 只移走旋轉的字，正文的首字母完整保留
+
 #### Scenario: 稿件行號
 - **WHEN** 稿件每行左側有連續行號
 - **THEN** 正文句子不夾入行號
@@ -50,6 +54,17 @@
 #### Scenario: 無法可靠判定版面
 - **WHEN** 某頁的版面無法可靠判定
 - **THEN** 仍輸出該頁文字，且 `warnings` 含該頁頁碼
+
+### Requirement: 未定稿警告
+PDF 帶有未定稿標示（Accepted Article、Article in Press／校樣、bioRxiv／medRxiv preprint、Author Manuscript、arXiv 側邊章、Accepted Manuscript）時，系統 MUST 在 `warnings` 說明種類，並建議改用正式出版的 PDF。系統 MUST NOT 因此停止處理，因為有些 preprint 沒有正式版。比對時 MUST 容許旋轉文字逐字反序，且 MUST NOT 把授權聲明中的「Author Accepted Manuscript (AAM)」當成稿件標示。
+
+#### Scenario: Accepted Article 稿件
+- **WHEN** 兩頁以上帶有旋轉的「Accepted Article」浮水印
+- **THEN** 照常輸出正文，`warnings` 建議改用正式出版的 PDF
+
+#### Scenario: 授權聲明提到 AAM
+- **WHEN** 首頁只在授權聲明中提到「any Author Accepted Manuscript (AAM) version」
+- **THEN** 不發未定稿警告
 
 ### Requirement: 排除掃描檔
 系統只處理可直接複製文字與插圖的 PDF。抽取前 MUST 檢查是否為掃描檔（含加了 OCR 文字層者）；是掃描檔時 MUST 停止處理並回報明確錯誤，MUST NOT 輸出品質不明的結果。判定取第 2 頁、中間頁、倒數第 2 頁，過半符合任一條件即為掃描檔：隱形文字（text render mode 3）占文字物件 ≥80%；或單一圖片覆蓋頁面 ≥80% 且該頁文字少於 200 字元。MUST NOT 只以「整頁大圖」判定。

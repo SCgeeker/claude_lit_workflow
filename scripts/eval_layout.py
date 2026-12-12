@@ -157,15 +157,17 @@ def evaluate_pdf(pdf_path: Path, max_pages: int = 6) -> Dict[str, Any]:
     if hasattr(z, "extract_pdf"):
         res = z.extract_pdf(pdf_path, max_pages=max_pages)
         text, warnings, layouts = res.text, res.warnings, res.layouts
+        draft = getattr(res, "draft", None)
     else:  # 舊版只有 extract_pages：抽整份後只留前 max_pages 頁，比對範圍與新版一致
         full, page_map = z.extract_pages(pdf_path)
         text = pages_subset(full, page_map, max_pages)
-        warnings, layouts = [], []
+        warnings, layouts, draft = [], [], None
     out = score(sentences, text)
     out.update(
         layout=layout_label(layouts) if layouts else "unknown",
         columns=[lay.columns for lay in layouts],
         covers=sum(1 for lay in layouts if lay.cover),
+        draft=draft or "",
         warnings=warnings,
     )
     return out
@@ -312,7 +314,7 @@ def summarize(results: List[Dict[str, Any]], baseline: Optional[Dict[str, Any]] 
         "all": _group_stats(results),
         "skipped_scanned": sum(1 for r in results if r.get("skipped") == "scanned"),
     }
-    for field in ("item_type", "source", "article_type", "layout"):
+    for field in ("item_type", "source", "article_type", "layout", "draft"):
         groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         for r in results:
             groups[r.get(field) or "-"].append(r)

@@ -42,7 +42,16 @@ from .models import (
     ZoteroCardsRequest,
     ZoteroCardsResult,
 )
-from .pdf_layout import PageLayout, analyze_page, contains_center, find_gutters, in_any, is_scanned_pdf
+from .pdf_layout import (
+    PageLayout,
+    analyze_page,
+    contains_center,
+    detect_draft,
+    find_gutters,
+    in_any,
+    is_scanned_pdf,
+    page_signature,
+)
 from .progress import ProgressCallback, ProgressEvent
 
 logger = logging.getLogger("claude_lit_workflow.api.zotero")
@@ -478,9 +487,18 @@ def page_text(
         return region_text(page, remove)
 
     remove = set(remove or ())
+    # 旋轉文字的範圍只套用在旋轉的字：範圍與正文行首重疊時不能連正文一起移走
     if layout.aside:
-        remove |= {_char_key(c) for c in page.chars if in_any(c, layout.aside)}
-    base = page.filter(lambda o: not in_any(o, layout.drop)) if layout.drop else page
+        remove |= {_char_key(c) for c in page.chars
+                   if not c.get("upright", True) and in_any(c, layout.aside)}
+
+    def dropped(o) -> bool:
+        if layout.drop and in_any(o, layout.drop):
+            return True
+        return bool(layout.drop_rotated) and o.get("object_type") == "char" \
+            and not o.get("upright", True) and in_any(o, layout.drop_rotated)
+
+    base = page.filter(lambda o: not dropped(o)) if (layout.drop or layout.drop_rotated) else page
     if len(layout.regions) <= 1:
         return region_text(base, remove)
 
@@ -507,6 +525,7 @@ class ExtractedPDF:
     page_map: "PageMap"
     warnings: List[str]
     layouts: List[PageLayout]
+    draft: Optional[str] = None  # 未定稿種類（Accepted Article、arXiv preprint 等）
 
 
 def _page_list(pages: List[int]) -> str:
@@ -521,6 +540,7 @@ def extract_pdf(pdf_path: Path, max_pages: Optional[int] = None) -> ExtractedPDF
     旁文雖排在全文末，仍對應回原頁；封面頁沒有文字，但不影響其他頁的頁碼。
     max_pages：只抽前幾頁（評估腳本用）。
     掃描檔（含加了 OCR 文字層者）直接報錯，不輸出品質不明的結果。
+    帶浮水印的未定稿（Accepted Article、preprint 等）只在 warnings 建議改用正式版，不阻擋。
     """
     import pdfplumber
 
@@ -538,6 +558,7 @@ def extract_pdf(pdf_path: Path, max_pages: Optional[int] = None) -> ExtractedPDF
                 layouts.append(page_layout(p, i, n, after_cover=bool(layouts) and layouts[-1].cover))
             heads = running_heads(pages)
             parts = [page_text(p, heads[i], layouts[i]) for i, p in enumerate(pages)]
+            draft = detect_draft([page_signature(p.chars) for p in pages])
     except Exception as e:
         raise ExtractionError(f"PDF 抽取失敗：{e}", hint="請確認 PDF 未加密且非純掃描影像") from e
 
@@ -558,6 +579,8 @@ def extract_pdf(pdf_path: Path, max_pages: Optional[int] = None) -> ExtractedPDF
             add(aside, i)
 
     warnings: List[str] = []
+    if draft:
+        warnings.append(draft[1])
     covers = [i for i, lay in enumerate(layouts, 1) if lay.cover]
     if covers:
         warnings.append(f"第 {_page_list(covers)} 頁判定為出版平台封面，未納入正文")
@@ -567,7 +590,7 @@ def extract_pdf(pdf_path: Path, max_pages: Optional[int] = None) -> ExtractedPDF
             f"第 {_page_list(unsure)} 頁版面無法可靠判定，可能有欄序交錯；"
             "這些頁的候選仍保留，引文若斷句異常請對照 PDF"
         )
-    return ExtractedPDF("\n\n".join(chunks), page_map, warnings, layouts)
+    return ExtractedPDF("\n\n".join(chunks), page_map, warnings, layouts, draft[0] if draft else None)
 
 
 def extract_pages(pdf_path: Path) -> Tuple[str, PageMap]:

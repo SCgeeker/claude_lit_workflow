@@ -1291,3 +1291,65 @@ def test_small_full_width_caption_below_two_columns_not_split(tmp_path):
     flat, _, _ = _flat(pdf)
     assert " ".join(cap.split()) in flat
     assert " ".join(LEFT.split()) in flat and " ".join(RIGHT.split()) in flat
+
+
+@pytest.mark.parametrize("mark", ["Accepted Article", "Downloaded from https://example.org on May 1"])
+def test_large_rotated_watermark_overlapping_line_starts_keeps_body(tmp_path, mark):
+    """旋轉大字浮水印的範圍與正文行首重疊：只移走旋轉的字，正文首字母不能被吃掉。"""
+    body = _wrap_words(LEFT + RIGHT, 90)
+    lines = [(60, 740 - i * 12, t) for i, t in enumerate(body)]
+    lines.append((75, 250, mark, 40, "F1", 90))
+    pdf = tmp_path / "rotated_mark.pdf"
+    _make_pdf(pdf, [lines])
+    res = zmod.extract_pdf(pdf)
+    main = res.text.split("\n\n")[0]
+    assert " ".join(main.split()) == " ".join(body)
+
+
+class TestDraftWarnings:
+    """維護者決定（2026-12-12）：帶浮水印的未定稿只警告、不阻擋，建議改用正式出版的 PDF。"""
+
+    @pytest.mark.parametrize("sigs, kind", [
+        (["x", "acceptedarticlexx", "yyacceptedarticle"], "Accepted Article"),
+        (["x", "elcitradetpecca", "elcitradetpecca"], "Accepted Article"),  # 旋轉文字逐字反序
+        (["articleinpress", "uncorrectedproof"], "Article in Press／校樣"),
+        (["biorxivpreprintdoi", "notcertifiedbypeerreview"], "bioRxiv／medRxiv preprint"),
+        (["authormanuscript", "body"], "Author Manuscript"),
+        (["arxiv:2401.01234v2[cs.cl]12jan2024", "body"], "arXiv preprint"),
+        (["thisisanacceptedmanuscriptof", "body"], "Accepted Manuscript"),
+    ])
+    def test_detect(self, sigs, kind):
+        assert pdf_layout.detect_draft(sigs)[0] == kind
+
+    @pytest.mark.parametrize("sigs", [
+        ["acceptedarticleonce", "body"],  # 只出現一頁
+        ["appliestoanyauthoracceptedmanuscript(aam)versionarisingfromthissubmission", "body"],
+        ["arxiv:2401.01234v2", "body", "body"][1:],  # 非首頁
+    ])
+    def test_not_draft(self, sigs):
+        assert pdf_layout.detect_draft(sigs) is None
+
+    def test_extract_warns_but_keeps_text(self, tmp_path):
+        pages = []
+        for text in (LEFT, RIGHT):
+            page = [(60, 700 - i * 12, t) for i, t in enumerate(_wrap_words(text, 90))]
+            page.append((40, 300, "Accepted Article", 30, "F1", 90))
+            pages.append(page)
+        pdf = tmp_path / "aa.pdf"
+        _make_pdf(pdf, pages)
+        res = zmod.extract_pdf(pdf)
+        assert res.draft == "Accepted Article"
+        assert any("請改用正式出版的 PDF" in w for w in res.warnings)
+        assert " ".join(LEFT.split()) in " ".join(res.text.split())
+
+    def test_tf_short_terms_page_after_cover(self, tmp_path):
+        cover = [(50, 740, "To cite this article: A. Author (2019) A study, Journal of Stuff"),
+                 (50, 720, "Submit your article to this journal")]
+        terms = [(50, 740, "expressly forbidden. Terms & Conditions of access and use can be found at"),
+                 (50, 728, "http://www.tandfonline.com/page/terms-and-conditions")]
+        body = [(50, 740 - i * 12, t) for i, t in enumerate(_wrap_words(LEFT, 90))]
+        pdf = tmp_path / "tf_short.pdf"
+        _make_pdf(pdf, [cover, terms, body])
+        res = zmod.extract_pdf(pdf)
+        assert "expressly forbidden" not in res.text
+        assert [lay.cover for lay in res.layouts] == [True, True, False]

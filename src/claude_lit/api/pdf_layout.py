@@ -68,8 +68,12 @@ _COVER_TERMS = [
         r"any substantial or systematic reproduction",
         r"the publisher does not give any warranty",
         r"full terms and conditions of use",
+        r"terms\s*&\s*conditions of access and use",
+        r"expressly forbidden",
     )
 ]
+# 只剩一兩行條款的第 2 頁（舊式 T&F 封面延續頁）：詞數在此之下時命中 1 個字樣即可
+_COVER_TERMS_SHORT_WORDS = 60
 _COVER_PATTERNS = [
     re.compile(p, re.IGNORECASE) for p in (
         r"this article was downloaded by",
@@ -113,15 +117,19 @@ class PageLayout:
     columns: int = 1
     gutters: List[float] = field(default_factory=list)
     regions: List[Region] = field(default_factory=list)  # 依閱讀順序
-    drop: List[BBox] = field(default_factory=list)  # 不輸出的文字範圍
-    aside: List[BBox] = field(default_factory=list)  # 移到旁文的文字範圍
+    drop: List[BBox] = field(default_factory=list)  # 不輸出的文字範圍（直排的字）
+    # 旋轉浮水印的範圍：只丟範圍內的旋轉字。大字浮水印的範圍常與正文行首重疊，
+    # 照範圍丟會吃掉正文首字母（實測：Wiley Accepted Article 稿）
+    drop_rotated: List[BBox] = field(default_factory=list)
+    aside: List[BBox] = field(default_factory=list)  # 移到旁文的旋轉文字範圍（只套用在旋轉的字）
     cover: bool = False
     ambiguous: bool = False
 
     @property
     def simple(self) -> bool:
         """單欄且無任何排除：沿用整頁抽取。"""
-        return len(self.regions) <= 1 and not self.drop and not self.aside and not self.cover
+        return (len(self.regions) <= 1 and not self.drop and not self.drop_rotated
+                and not self.aside and not self.cover)
 
 
 # ── 基本幾何 ────────────────────────────────────────────────────────────────
@@ -337,7 +345,8 @@ def is_cover_terms_page(text: str, n_words: int) -> bool:
     """接在封面之後的使用條款頁（Taylor & Francis 舊式封面的第 2 頁）。"""
     if n_words > 2 * _COVER_MAX_WORDS:
         return False
-    return sum(1 for p in _COVER_TERMS if p.search(text)) >= _COVER_MIN_HITS
+    hits = sum(1 for p in _COVER_TERMS if p.search(text))
+    return hits >= _COVER_MIN_HITS or (hits >= 1 and n_words <= _COVER_TERMS_SHORT_WORDS)
 
 
 def line_number_words(words: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -425,7 +434,8 @@ def analyze_page(
     for run in _vertical_runs(rotated):
         text = "".join(w.get("text", "") for w in run)
         spaced = _row_text(run)
-        target = layout.drop if (_WATERMARK.search(spaced) or _WATERMARK.search(text)) else layout.aside
+        mark = _WATERMARK.search(spaced) or _WATERMARK.search(text) or _WATERMARK.search(text[::-1])
+        target = layout.drop_rotated if mark else layout.aside
         target.append(_bbox(run))
 
     # 3. 頁緣的下載浮水印、稿件行號
@@ -636,3 +646,48 @@ def is_scanned_pdf(pdf_path) -> bool:
         return bool(idx) and votes * 2 > len(idx)
     finally:
         doc.close()
+
+
+# ── 未定稿（帶浮水印的 preprint／已接受稿）────────────────────────────────
+# 維護者決定（2026-12-12）：挑出來建議改用正式出版的 PDF；只警告、不阻擋（有些 preprint 沒有正式版）。
+# 比對對象為頁面字元去除空白後的小寫字串；旋轉文字可能逐字反序，所以正反都比。
+# (種類, 警告, 字樣, 至少幾頁命中, 首頁命中即成立)
+_DRAFT_RULES = [
+    ("Accepted Article", "這是 Accepted Article 稿件，請改用正式出版的 PDF",
+     [r"acceptedarticle"], 2, False),
+    ("Article in Press／校樣", "這是 Article in Press／校樣稿件，請改用正式出版的 PDF",
+     [r"articleinpress", r"uncorrectedproof", r"correctedproof"], 2, False),
+    ("bioRxiv／medRxiv preprint", "這是 bioRxiv／medRxiv preprint，若已正式出版請改用正式版 PDF",
+     [r"biorxivpreprint", r"medrxivpreprint", r"notcertifiedbypeerreview"], 2, False),
+    ("Author Manuscript", "這是 Author Manuscript（PMC）稿件，請改用正式出版的 PDF",
+     [r"authormanuscript", r"nihpublicaccess"], 2, True),
+    ("arXiv preprint", "這是 arXiv preprint，若已正式出版請改用正式版 PDF",
+     [r"arxiv:\d{4}\.\d{4,5}v\d+"], 0, True),
+    ("Accepted Manuscript", "這是 Accepted Manuscript 稿件，請改用正式出版的 PDF",
+     [r"acceptedmanuscript"], 0, True),
+]
+# 授權聲明中的「any Author Accepted Manuscript (AAM) version」不是稿件標示
+_AAM_LICENSE = re.compile(r"anyauthoracceptedmanuscript\(?aam\)?(version)?")
+
+
+def page_signature(chars: Sequence[Dict[str, Any]]) -> str:
+    """頁面所有字元依內容流順序相接、去除空白、轉小寫。"""
+    return re.sub(r"\s+", "", "".join(c.get("text", "") for c in chars)).lower()
+
+
+def _has_marker(sig: str, patterns: Sequence[str]) -> bool:
+    sig = _AAM_LICENSE.sub("", sig)
+    rev = sig[::-1]
+    return any(re.search(p, sig) or re.search(p, rev) for p in patterns)
+
+
+def detect_draft(signatures: Sequence[str]) -> Optional[Tuple[str, str]]:
+    """依各頁字串判定未定稿，回傳 (種類, 警告)；不是未定稿回 None。"""
+    if not signatures:
+        return None
+    for kind, message, patterns, min_pages, first_page in _DRAFT_RULES:
+        if first_page and _has_marker(signatures[0], patterns):
+            return kind, message
+        if min_pages and sum(1 for s in signatures if _has_marker(s, patterns)) >= min_pages:
+            return kind, message
+    return None
