@@ -928,3 +928,46 @@ class TestMalformedCandidateOutput:
         )
         assert len(res.candidates) == 2
         assert any("拆出 2 段" in w for w in res.warnings)
+
+
+class TestSeparatorVariants:
+    """PR #5 第二輪：分隔線規則不可比 main 嚴格。"""
+
+    TWO = ("Prior to the twentieth century, theories of knowledge were inherently perceptual.",
+           "Perceptual symbols are modal and analogical.")
+
+    @pytest.mark.parametrize("fmt", [
+        "**===候選===**\n原文：{q}\n類型：claim\n理由：r\n",
+        "===候選=== {i}\n原文：{q}\n類型：claim\n理由：r\n",
+        "===候選=== 原文：{q}\n類型：claim\n理由：r\n",
+        "===候選 {i}===\n原文：{q}\n類型：claim\n理由：r\n",
+    ])
+    def test_loose_candidate_separators(self, fmt):
+        out = "".join(fmt.format(q=q, i=i) for i, q in enumerate(self.TWO, 1))
+        cands = zmod.parse_highlight_candidates(out)
+        assert [c["quote"] for c in cands] == list(self.TWO)
+        assert all(c["reason"] == "r" for c in cands)
+
+    def test_crlf(self):
+        out = "".join(f"===候選===\r\n原文：{q}\r\n類型：claim\r\n" for q in self.TWO)
+        out += "===Locate===\r\n原文：Third quote.\r\n"
+        assert [c["quote"] for c in zmod.parse_highlight_candidates(out)] == [*self.TWO, "Third quote."]
+
+    def test_prefix_noise_before_label(self):
+        out = f"===候選===\n原文：{self.TWO[0]}\nI類型：claim\n理由：r\n"
+        c = zmod.parse_highlight_candidates(out)[0]
+        assert c["quote"] == self.TWO[0] and c["category"] == "claim"
+
+    def test_end_marker_trailing_text_ignored(self):
+        out = f"===候選===\n原文：{self.TWO[0]}\n類型：claim\n理由：r\n===END===\n以上共 1 段，供參考。\n"
+        assert len(zmod.candidate_blocks(out)) == 1
+        assert len(zmod.parse_highlight_candidates(out)) == 1
+
+    def test_warns_missing_category(self, fake_pages, tmp_path):
+        out = f"===候選===\n原文：{self.TWO[0]}\n"
+        pdf = tmp_path / "p.pdf"
+        pdf.write_bytes(b"%PDF")
+        res = zmod.generate_highlight_guide(
+            HighlightGuideRequest(pdf=pdf, output_path=tmp_path / "hl.md"), llm=FakeLLM(out)
+        )
+        assert any("缺少類型或理由" in w for w in res.warnings)

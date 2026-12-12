@@ -529,19 +529,30 @@ def page_of(offset: int, page_map) -> Optional[int]:
     return page_map[max(idx, 0)][1]
 
 
-# 分隔線：獨立成行的 ===任意文字===（模型偶爾寫成 ===Locate=== 等）；只有等號的 ====== 不算
-_CAND_SPLIT = re.compile(r"(?m)^[ \t]*===[ \t]*[^=\s][^=\n]*===[ \t]*$")
+# 分隔線：含「候選」者沿用寬鬆規則（可夾在粗體、編號或同一行內容之間）；
+# 其他文字（模型偶爾寫成 ===Locate===）須獨立成行；只有等號的 ====== 不算
+_CAND_SPLIT = re.compile(
+    r"===[ \t]*(?:候選|CANDIDATE)[^=\n]*===|^[ \t]*===[ \t]*[^=\s][^=\n]*===[ \t\r]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+# 結尾標記（===END=== 等）之後的說明文字不是候選
+_CAND_END = re.compile(r"^[ \t]*===[ \t]*(?:END|結束|完)[ \t]*===", re.IGNORECASE | re.MULTILINE)
+# 標籤前容許 1–2 個雜字（實測出現過 I類型：）
+_LABEL_PREFIX = r"^\s*[^\s：:]{0,2}?"
 _FIELD_PATS = {
     # 標籤後容許最多 4 個雜字（實測出現過 原文D：、原文N:）
-    "quote": re.compile(r"^\s*(?:原文|Quote)[^：:\n]{0,4}[：:]\s*(.*)$", re.IGNORECASE),
-    "category": re.compile(r"^\s*(?:類型|Type|Category)\s*[：:]\s*(.*)$", re.IGNORECASE),
-    "reason": re.compile(r"^\s*(?:理由|Reason)\s*[：:]\s*(.*)$", re.IGNORECASE),
+    "quote": re.compile(_LABEL_PREFIX + r"(?:原文|Quote)[^：:\n]{0,4}[：:]\s*(.*)$", re.IGNORECASE),
+    "category": re.compile(_LABEL_PREFIX + r"(?:類型|Type|Category)\s*[：:]\s*(.*)$", re.IGNORECASE),
+    "reason": re.compile(_LABEL_PREFIX + r"(?:理由|Reason)\s*[：:]\s*(.*)$", re.IGNORECASE),
 }
 
 
 def candidate_blocks(llm_output: str) -> List[str]:
-    """切出 ===候選=== 區塊（去掉空白區塊）。"""
-    return [b for b in _CAND_SPLIT.split(llm_output)[1:] if b.strip()]
+    """切出 ===候選=== 區塊（去掉空白與只有裝飾符號的區塊；===END=== 之後不算）。"""
+    end = _CAND_END.search(llm_output)
+    if end:
+        llm_output = llm_output[:end.start()]
+    return [b for b in _CAND_SPLIT.split(llm_output)[1:] if b.strip(" \t\r\n*=")]
 
 
 def parse_highlight_candidates(llm_output: str) -> List[Dict[str, str]]:
@@ -581,8 +592,8 @@ def parse_highlight_candidates(llm_output: str) -> List[Dict[str, str]]:
                     fields[name] = m.group(1).strip()
                     matched = True
                     break
-            if matched or not line.strip() or re.fullmatch(r"\s*=+\s*", line):
-                continue  # 空行、只有等號的裝飾線
+            if matched or not line.strip() or re.fullmatch(r"\s*[=*]+\s*", line):
+                continue  # 空行、只有等號或星號的裝飾線（如粗體分隔線殘留的 **）
             if current:
                 fields[current] = (fields[current] + " " + line.strip()).strip()
             else:
@@ -795,7 +806,10 @@ def generate_highlight_guide(
     if len(raw) < n_blocks:
         logger.info("LLM 原始輸出（前 800 字元）：%s", llm_output[:800])
         warnings.append(f"模型輸出 {n_blocks} 個候選區塊，只解析出 {len(raw)} 段；其餘格式無法辨識，已略過")
-    elif len(raw) > n_blocks:
+    missing = sum(1 for c in raw if not c["category"] or not c["reason"])
+    if missing:
+        warnings.append(f"{missing} 段候選缺少類型或理由（模型輸出格式不完整），引文仍保留")
+    if len(raw) > n_blocks:
         warnings.append(
             f"模型輸出 {n_blocks} 個候選區塊，拆出 {len(raw)} 段（有區塊漏了分隔線）；"
             "請留意這些段落的類型與理由是否對應"
