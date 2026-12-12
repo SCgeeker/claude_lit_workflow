@@ -582,3 +582,32 @@ class TestCustomColorsAndCleanup:
         # 只差在詞中間起訖時，擴到完整的詞
         s0, s1 = zmod.snap_span(text, text.index("ticipants"), text.index("ictions") + 3)
         assert text[s0:s1] == "participants’ predictions"
+
+
+class TestSnapSpanAbbreviations:
+    """實測回報：縮寫的句點不可當成句末切掉引文開頭。"""
+
+    TAIL = " argued that perceptual symbols underlie conceptual processing in every task we examined here."
+
+    @pytest.mark.parametrize("head", [
+        "Smith et al. (2004)",
+        "See Fig. 2 for the model; it",
+        "Some tasks, e.g. naming,",
+        "Other tasks, i.e. Verification,",
+        "Prior work (cf. Barsalou)",
+        "As J. Smith",
+    ])
+    def test_abbreviation_not_sentence_break(self, head):
+        text = head + self.TAIL
+        s0, s1 = zmod.snap_span(text, 0, len(text))
+        assert text[s0:s1] == text
+
+    def test_real_sentence_break_still_trimmed(self):
+        text = "ipants’ predictions. The" + self.TAIL
+        s0, s1 = zmod.snap_span(text, 0, len(text))
+        assert text[s0:s1].startswith("The argued")
+
+    def test_lowercase_after_period_not_break(self):
+        text = "values were 2.5 s. and" + self.TAIL
+        s0, s1 = zmod.snap_span(text, 0, len(text))
+        assert text[s0:s1] == text

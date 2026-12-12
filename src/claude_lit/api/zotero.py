@@ -305,7 +305,25 @@ def parse_highlight_candidates(llm_output: str) -> List[Dict[str, str]]:
 
 
 _WORD_CHAR = re.compile(r"[\w’'\-]")
-_SENTENCE_BREAK = re.compile(r"[.!?。！？]\s+")
+# 句末：中文句末標點，或西文 .!? 後接空白、再接大寫字母或引號／括號開頭
+_SENTENCE_BREAK = re.compile(r"[。！？]\s*|[.!?]\s+(?=[\"“‘'(\[A-Z])")
+# 句點後不算句末的縮寫（不分大小寫）
+_ABBREVIATIONS = {
+    "al", "fig", "figs", "eg", "ie", "cf", "viz", "vs", "etc", "eq", "eqs", "ref", "refs",
+    "no", "vol", "pp", "p", "ch", "sec", "dr", "mr", "ms", "prof", "approx", "resp", "ca",
+}
+_TOKEN_BEFORE = re.compile(r"([A-Za-z.]+)$")
+
+
+def _is_abbreviation(text: str, dot_index: int) -> bool:
+    """dot_index 的句點是否屬於縮寫（et al.、Fig.、e.g.、i.e.、單一大寫字母縮名等）。"""
+    m = _TOKEN_BEFORE.search(text[:dot_index])
+    if not m:
+        return False
+    token = m.group(1).strip(".").replace(".", "").lower()
+    if token in _ABBREVIATIONS:
+        return True
+    return len(m.group(1).strip(".")) == 1 and m.group(1)[-1].isupper()  # 人名縮寫 J. Smith
 
 
 def snap_span(text: str, start: int, end: int) -> Tuple[int, int]:
@@ -319,9 +337,14 @@ def snap_span(text: str, start: int, end: int) -> Tuple[int, int]:
     while end < len(text) and end > 0 and _WORD_CHAR.match(text[end - 1]) and _WORD_CHAR.match(text[end]):
         end += 1
     span = text[start:end]
-    m = _SENTENCE_BREAK.search(span)
-    if m and m.end() <= 0.3 * len(span):
+    limit = 0.3 * len(span)
+    for m in _SENTENCE_BREAK.finditer(span):
+        if m.end() > limit:
+            break
+        if span[m.start()] == "." and _is_abbreviation(span, m.start()):
+            continue
         start += m.end()
+        break
     return start, end
 
 
