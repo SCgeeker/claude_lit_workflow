@@ -6,4 +6,4 @@
 - [ ] **NVIDIA 預設模型已停用**：`meta/llama-3.1-8b-instruct` 自 2026-08-26 起回傳 410。需更換預設模型，並同步更新文件。
 - [ ] **Zotero 筆記的 LaTeX 不會自動轉成數學式**：簡報寫回 Zotero 子筆記後，算式仍是 LaTeX 原始碼，須手動轉換。
 
-已成案：PDF 版面抽取（欄序、斷字與黏字）→ `changes/layout-aware-extraction/`
+已成案：PDF 版面抽取（欄序）→ `changes/layout-aware-extraction/`
