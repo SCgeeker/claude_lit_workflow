@@ -326,7 +326,7 @@ functional conceptual system.
 def fake_pages(monkeypatch):
     text = "\n\n".join(PAGES)
     starts = [0, len(PAGES[0]) + 2]
-    monkeypatch.setattr(zmod, "extract_pages", lambda p: (text, starts))
+    monkeypatch.setattr(zmod, "extract_pdf", lambda p: zmod.ExtractedPDF(text, starts, [], []))
 
 
 class TestHighlightGuide:
@@ -449,9 +449,10 @@ class TestSlidesNote:
 
 
 def _make_pdf(path: Path, lines_per_page):
-    """寫一份最小 PDF；lines_per_page 每頁為 [(x, y, text[, size[, font]]), ...]。
+    """寫一份最小 PDF；lines_per_page 每頁為 [(x, y, text[, size[, font[, rotate]]]), ...]。
 
     font：F1 Helvetica（預設）、F2 Helvetica-Bold、F3 Helvetica-Oblique；size 預設 9pt。
+    rotate=90：文字逆時針轉 90 度（側邊直排文字）。
     """
     objs = ["<< /Type /Catalog /Pages 2 0 R >>", None,
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
@@ -461,7 +462,8 @@ def _make_pdf(path: Path, lines_per_page):
     for lines in lines_per_page:
         ops = " ".join(
             f"BT /{ln[4] if len(ln) > 4 else 'F1'} {ln[3] if len(ln) > 3 else 9} Tf "
-            f"{ln[0]} {ln[1]} Td ({ln[2]}) Tj ET" for ln in lines
+            + (f"0 1 -1 0 {ln[0]} {ln[1]} Tm" if len(ln) > 5 and ln[5] == 90 else f"{ln[0]} {ln[1]} Td")
+            + f" ({ln[2]}) Tj ET" for ln in lines
         )
         objs.append(f"<< /Length {len(ops)} >>\nstream\n{ops}\nendstream")
         content = len(objs)
@@ -971,3 +973,179 @@ class TestSeparatorVariants:
             HighlightGuideRequest(pdf=pdf, output_path=tmp_path / "hl.md"), llm=FakeLLM(out)
         )
         assert any("缺少類型或理由" in w for w in res.warnings)
+
+
+# ── 版面感知抽取（openspec change layout-aware-extraction）────────────────────
+
+THIRD = ("Mental simulation supports the comprehension of sentences about physical events. "
+         "Readers construct situation models that preserve spatial relations among objects. ") * 3
+ABSTRACT = ("We report a series of experiments on how readers represent object orientation. "
+            "Across four studies the match advantage was reliable but smaller than expected. ") * 2
+
+
+def _flat(pdf):
+    text, page_map = zmod.extract_pages(pdf)
+    return " ".join(text.split()), text, page_map
+
+
+def _columns(texts, xs, top=740, step=12, width=48, offsets=None, size=9):
+    lines = []
+    for c, (t, x) in enumerate(zip(texts, xs)):
+        off = (offsets or [0] * len(xs))[c]
+        for i, ln in enumerate(_wrap_words(t, width)):
+            lines.append((x, top - off - i * step, ln, size))
+    return lines
+
+
+class TestLayoutAwareExtraction:
+    def test_misaligned_baselines_still_two_columns(self, tmp_path):
+        """左右欄各行高度錯開（舊規則因基線不對齊判成單欄，逐行交錯）。"""
+        left = [(50, 740 - i * 12, t) for i, t in enumerate(_wrap_words(LEFT))]
+        right = [(320, 734 - i * 13, t) for i, t in enumerate(_wrap_words(RIGHT))]
+        pdf = tmp_path / "misaligned.pdf"
+        _make_pdf(pdf, [left + right])
+        flat, _, _ = _flat(pdf)
+        assert "theories of knowledge were inherently perceptual. Philosophers assumed" in flat
+        assert "can implement a fully functional conceptual system. Perceptual symbols" in flat
+        assert flat.index("Prior to") < flat.index("A perceptual theory")
+
+    def test_full_width_abstract_above_two_columns(self, tmp_path):
+        lines = [(50, 760, "Orientation in Mental Simulation", 14, "F2")]
+        abstract = _wrap_words(ABSTRACT, 100)
+        lines += [(50, 730 - i * 12, t) for i, t in enumerate(abstract)]
+        lines += _columns([LEFT, RIGHT], [50, 320], top=730 - len(abstract) * 12 - 30)
+        pdf = tmp_path / "abstract.pdf"
+        _make_pdf(pdf, [lines])
+        flat, _, _ = _flat(pdf)
+        assert " ".join(ABSTRACT.split()) in flat
+        assert "theories of knowledge were inherently perceptual. Philosophers assumed" in flat
+        assert "can implement a fully functional conceptual system. Perceptual symbols" in flat
+        assert flat.index("We report") < flat.index("Prior to") < flat.index("A perceptual theory")
+
+    def test_three_columns(self, tmp_path):
+        lines = _columns([LEFT, RIGHT, THIRD], [40, 230, 420], width=30)
+        pdf = tmp_path / "three.pdf"
+        _make_pdf(pdf, [lines])
+        flat, _, _ = _flat(pdf)
+        for t in (LEFT, RIGHT, THIRD):
+            assert " ".join(t.split()) in flat
+        assert flat.index("Prior to") < flat.index("A perceptual theory") < flat.index("Mental simulation")
+
+    def test_mid_page_full_width_figure_columns_flow_around(self, tmp_path):
+        """頁中全寬圖說：兩欄正文繞過圖說，上下半欄的句子仍連續。"""
+        left, right = _wrap_words(LEFT), _wrap_words(RIGHT)
+        h = len(left) // 2
+        lines = []
+        for i, t in enumerate(left[:h]):
+            lines.append((50, 740 - i * 12, t))
+        for i, t in enumerate(right[:h]):
+            lines.append((320, 740 - i * 12, t))
+        cap = _wrap_words("Figure 1 shows the mean response times for each condition across all participants "
+                          "in the experiment with standard errors.", 100)
+        lines += [(50, 600 - i * 12, t) for i, t in enumerate(cap)]
+        for i, t in enumerate(left[h:]):
+            lines.append((50, 560 - i * 12, t))
+        for i, t in enumerate(right[h:]):
+            lines.append((320, 560 - i * 12, t))
+        pdf = tmp_path / "float.pdf"
+        _make_pdf(pdf, [lines])
+        flat, _, _ = _flat(pdf)
+        assert " ".join(LEFT.split()) in flat
+        assert " ".join(RIGHT.split()) in flat
+        assert "mean response times for each condition" in flat
+
+    def test_single_column_with_indented_list_and_side_by_side_figure(self, tmp_path):
+        body = _wrap_words(LEFT + RIGHT, 100)
+        lines, y = [], 740
+        for i, t in enumerate(body):
+            lines.append((50, y, t, 9))
+            y -= 12
+            if i == 2:  # 縮排清單
+                for k in range(3):
+                    lines.append((80, y, f"- item {k} of the indented list keeps a hanging indent here", 9))
+                    y -= 12
+            if i == 4:  # 並排兩張圖的小字標籤
+                for k in range(8):
+                    lines.append((60, y, f"panel A label {k} reaction time ms", 6))
+                    lines.append((330, y, f"panel B label {k} accuracy percent", 6))
+                    y -= 8
+        pdf = tmp_path / "single.pdf"
+        _make_pdf(pdf, [lines])
+        flat, _, _ = _flat(pdf)
+        # 清單與圖內標籤各自完整；拿掉它們後，正文依原順序連續
+        items = [f"- item {k} of the indented list keeps a hanging indent here" for k in range(3)]
+        labels = [f"panel {p} label {k} {t}" for k in range(8)
+                  for p, t in (("A", "reaction time ms"), ("B", "accuracy percent"))]
+        rest = flat
+        for frag in items + labels:
+            assert frag in rest
+            rest = rest.replace(frag, " ")
+        assert " ".join(rest.split()) == " ".join(body)
+
+    def test_platform_cover_page_excluded_page_numbers_kept(self, tmp_path):
+        cover = [(50, 740 - i * 14, t) for i, t in enumerate([
+            "This article was downloaded by: [National Taiwan Normal University]",
+            "On: 12 May 2020, At: 03:12",
+            "Publisher: Routledge",
+            "To cite this article: A. Author (2019) A study of things, Journal of Stuff, 12:3, 1-20",
+            "Submit your article to this journal",
+            "View related articles",
+            "Full Terms & Conditions of access and use can be found at the publisher site",
+        ])]
+        body = [(50, 740 - i * 12, t) for i, t in enumerate(_wrap_words(LEFT, 90))]
+        pdf = tmp_path / "cover.pdf"
+        _make_pdf(pdf, [cover, body])
+        flat, text, page_map = _flat(pdf)
+        assert "downloaded by" not in flat.lower()
+        assert "Submit your article" not in flat
+        assert zmod.page_of(text.index("Prior to"), page_map) == 2
+
+    def test_manuscript_line_numbers_excluded(self, tmp_path):
+        body = _wrap_words(LEFT + RIGHT, 90)
+        lines = []
+        for i, t in enumerate(body):
+            lines.append((20, 740 - i * 14, str(i + 1)))
+            lines.append((60, 740 - i * 14, t))
+        pdf = tmp_path / "manuscript.pdf"
+        _make_pdf(pdf, [lines])
+        flat, _, _ = _flat(pdf)
+        assert flat == " ".join((LEFT + RIGHT).split())
+
+    def test_download_watermark_dropped_and_side_text_aside(self, tmp_path):
+        body = [(60, 740 - i * 12, t) for i, t in enumerate(_wrap_words(LEFT, 90))]
+        body.append((60, 30, "Downloaded from https://journals.sagepub.com at UNIV on May 1, 2020", 7))
+        body.append((585, 300, "Psychological Science 31(4)", 7, "F1", 90))
+        pdf = tmp_path / "watermark.pdf"
+        _make_pdf(pdf, [body])
+        flat, text, _ = _flat(pdf)
+        assert "Downloaded from" not in flat
+        assert flat.startswith(" ".join(LEFT.split()))
+
+    def test_ambiguous_layout_warns_with_page(self, tmp_path):
+        """欄間有不少跨越的詞：仍輸出文字，並在 warnings 列出頁碼。"""
+        left, right = _wrap_words(LEFT * 2), _wrap_words(RIGHT * 2)
+        lines = []
+        for i in range(len(left)):
+            lines.append((50, 740 - i * 12, left[i]))
+            lines.append((320, 740 - i * 12, right[i]))
+        # 幾個橫跨欄間的窄片段（如誤排的表格列）
+        for k in range(3):
+            lines.append((180, 740 - (len(left) + 2 + k) * 12,
+                          "this row spans across the gutter between both columns"))
+        p1 = [(50, 740 - i * 12, t) for i, t in enumerate(_wrap_words(LEFT, 90))]
+        pdf = tmp_path / "ambiguous.pdf"
+        _make_pdf(pdf, [p1, lines])
+        res = zmod.extract_pdf(pdf)
+        assert "Prior to" in res.text
+        assert res.layouts[1].ambiguous and not res.layouts[0].ambiguous
+        assert any("第 2 頁" in w for w in res.warnings)
+
+    def test_guide_result_carries_layout_warning(self, tmp_path, monkeypatch):
+        text = "\n\n".join(PAGES)
+        monkeypatch.setattr(zmod, "extract_pdf", lambda p: zmod.ExtractedPDF(
+            text, [0, len(PAGES[0]) + 2], ["第 2 頁版面無法可靠判定"], []))
+        res = zmod.generate_highlight_guide(
+            HighlightGuideRequest(pdf=tmp_path / "x.pdf", output_path=tmp_path / "hl.md"),
+            llm=FakeLLM(LLM_OUT),
+        ) if (tmp_path / "x.pdf").write_bytes(b"%PDF") or True else None
+        assert "第 2 頁版面無法可靠判定" in res.warnings

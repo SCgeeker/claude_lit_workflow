@@ -83,8 +83,9 @@ PDF 內文的版面隨 article type 與 journal 而異：preprint 較單純，�
 
 ## Impact
 
-- 修改：`api/zotero.py`（`find_gutter`、`page_text`、`region_text`、`extract_pages`）
-- 測試：`tests/unit/test_zotero.py` 新增合成版面；新增評估腳本
+- 修改：`api/zotero.py`（`find_gutter`、`page_text`、`region_text`、`extract_pages`；新增 `extract_pdf` 回傳版面警告）
+- 新增：`api/pdf_layout.py`（版面判定：欄間、全寬分區、非內文排除）
+- 測試：`tests/unit/test_zotero.py` 新增合成版面；新增評估腳本 `scripts/eval_layout.py` 與 `tests/unit/test_eval_layout.py`
 - 不變：grounding 的 normalize 規則（須與 vault `quote_check.py` 同步）
 - 不含：OCR（母體中 25 份沒有文字層）、slides／zettel 使用的 `pdf_extractor.py`。後者是否共用新抽取器，另案評估。
 - 風險：分區規則變複雜，可能使原本正確的單欄文章退步，所以驗收包含「單欄不退步」。
