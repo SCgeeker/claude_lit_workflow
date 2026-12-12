@@ -140,8 +140,9 @@ Thumbs.db
 # Note: Exclude index.db from git (contains embargo research papers)
 # Note: Exclude output/, archive/, knowledge_base/papers/ (personal use)
 
-# Paper analysis notes (ensure this is at the end)
+# Personal files (ensure these are at the end)
 **/papers/*.md
+**/index.db
 
 # Claude Code 本地設定
 .claude/settings.local.json

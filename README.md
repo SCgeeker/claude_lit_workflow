@@ -76,9 +76,22 @@ uv run zettel --pdf paper.pdf --no-ground                  # 關閉逐字回溯�
 | `uv run guide "需求" --provider X` | 用指定 LLM 依"需求"回覆建議的 CLI 指令 |
 | `uv run slides --pdf paper.pdf` | 從 PDF 生成投影片 |
 | `uv run zettel --pdf paper.pdf` | 從 PDF 生成原子卡片 |
+| `uv run slides --zotero ITEM --zotero-note` | PDF 直接取自 Zotero，簡報摘要存成該書目的 Zotero 筆記 |
+| `uv run zotero-lit highlights ITEM --note` | 畫線候選提示（逐字比對 PDF），存成 Zotero 筆記供 reader 對照 |
+| `uv run zotero-lit cards ITEM --out <vault 暫存區>` | 由 Zotero reader 的畫線與筆記生成 Markdown 卡片 |
 | `uv run mcp-server` | 啟動 MCP server（stdio；`--transport http` 為 Streamable HTTP） |
 
 完整參數：執行 `uv run <指令> --help`，或 `uv run guide` 印出所有選項與風格清單；行為規格見 `openspec/`。
+
+## Zotero 閱讀流程
+
+先在 Zotero reader 畫線、寫筆記，再轉成卡片。`ITEM` 可為 Zotero item key、`zotero://select` 連結或 citekey；PDF 與 citekey 直接從本機 Zotero 取得，不必匯出 `.bib`。
+
+1. **閱讀前**：`uv run zotero-lit highlights ITEM --note` 列出值得畫線的原文段落。每段都會逐字比對 PDF，比對不到就丟棄；存成 Zotero 子筆記後可在 reader 側欄對照。需要整體概覽時，用 `uv run slides --zotero ITEM --zotero-note` 把簡報摘要也存成筆記。
+2. **閱讀時**：在 Zotero reader 畫線，想法寫在標注的 comment。可用顏色區分語意（如黃色＝主張）。
+3. **閱讀後**：`uv run zotero-lit cards ITEM --out <vault 暫存區> --color-label yellow=claim`。每條標注一張卡：逐字引文、頁碼、回跳 reader 的 `zotero://open-pdf` 連結、你的筆記；另有 `{citekey}-index.md` 索引。重跑時已存在的卡片不覆寫（`--force` 才覆寫），Zotero 已刪除的標注只回報不刪檔。重跑 `--zotero-note` / `--note` 時，上次生成且沒被你編輯過的筆記會直接覆寫；編輯過就另建新筆記。
+
+設定：Zotero 設定 → 進階 → 勾選「允許此電腦上的其他應用程式與 Zotero 通訊」。寫入筆記需金鑰：Zotero 10+ 執行 `uv run zotero-lit auth`，舊版填 `ZOTERO_API_KEY` + `ZOTERO_LIBRARY_ID`（見 `.env.example`）。citekey 依序取 Zotero 原生欄位 → Extra 的 `Citation Key:` → Better BibTeX → `Author-Year`。卡片與索引模板在 `templates/markdown/zotero_annotation_*.jinja2`，可依 vault 格式改寫。
 
 ## MCP Server
 
@@ -92,7 +105,7 @@ uv run mcp-server --transport http --port 8765     # Streamable HTTP（遠端平
 claude mcp add lit-workflow -- uv --directory /path/to/claude_lit_workflow run mcp-server
 ```
 
-提供 5 tools（generate_slides / generate_zettel / check_setup / list_options / read_output）、6 resources（模板、風格、自訂需求、脫敏設定）、2 prompts（渲染完成的提示詞）。生成由伺服器端 LLM 完成，API key 只存在伺服器行程、不經協定傳輸；長時生成會發 progress notification（建議 client timeout ≥ 360 秒）。
+提供 7 tools（generate_slides / generate_zettel / zotero_highlight_guide / zotero_annotation_cards / check_setup / list_options / read_output）、6 resources（模板、風格、自訂需求、脫敏設定）、2 prompts（渲染完成的提示詞）。生成由伺服器端 LLM 完成，API key 只存在伺服器行程、不經協定傳輸；長時生成會發 progress notification（建議 client timeout ≥ 360 秒）。
 
 ## 模板與設定（cwd 覆蓋機制）
 

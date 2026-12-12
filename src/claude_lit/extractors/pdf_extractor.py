@@ -85,6 +85,7 @@ class PDFExtractor:
         full_text, refs_stripped = self._strip_references(full_text)
 
         # 限制字元數
+        original_char_count = len(full_text)
         if len(full_text) > self.max_chars:
             full_text = full_text[:self.max_chars]
             truncated = True
@@ -102,6 +103,7 @@ class PDFExtractor:
             "file_name": pdf_path.name,
             "full_text": full_text,
             "char_count": len(full_text),
+            "original_char_count": original_char_count,
             "truncated": truncated,
             "references_stripped": refs_stripped,
             "structure": structure,

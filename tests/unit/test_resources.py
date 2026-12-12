@@ -17,6 +17,9 @@ SYNCED_RESOURCES = [
     "templates/styles/academic_styles.yaml",
     "templates/markdown/zettelkasten_card.jinja2",
     "templates/markdown/zettelkasten_index.jinja2",
+    "templates/prompts/highlight_guide_template.jinja2",
+    "templates/markdown/zotero_annotation_card.jinja2",
+    "templates/markdown/zotero_annotation_index.jinja2",
     "config/settings.yaml",
     "config/model_selection.yaml",
 ]
