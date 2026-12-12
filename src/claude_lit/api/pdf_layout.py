@@ -16,7 +16,7 @@
 import re
 from dataclasses import dataclass, field
 from statistics import median
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 BBox = Tuple[float, float, float, float]  # (x0, top, x1, bottom)
 
@@ -38,6 +38,8 @@ _FRAGMENT_GAP = 1.0
 _MIN_WORDS = 40
 # 全寬列：片段跨過欄間，且欄間兩側各伸出文字區寬度的這個比例
 _STRADDLE = 0.08
+# 比正文字級小這麼多（pt）的詞不參與欄間判定（與 api.zotero 的小字規則一致）
+_SMALL_FONT_DELTA = 0.75
 # 分欄區少於這麼多列時併入全寬（避免摘要中偶一行的大詞距把摘要切開）
 _MIN_COLUMN_ROWS = 3
 
@@ -50,7 +52,24 @@ _WATERMARK = re.compile(
     r"|\bfor\s+personal\s+use\s+only\b",
     re.IGNORECASE,
 )
-# 出版平台封面頁的字樣；第 1 頁命中其中 2 種以上即視為封面
+# 出版平台封面頁的字樣；第 1 頁命中其中 2 種以上即視為封面。
+# 弱字樣（論文首頁也常見）不能單獨構成封面：至少要再有一個強字樣命中
+_COVER_WEAK = [
+    re.compile(p, re.IGNORECASE) for p in (
+        r"permissions\s*:",
+        r"downloaded from",
+        r"terms and conditions",
+    )
+]
+# Taylor & Francis 舊式封面的第 2 頁（使用條款）
+_COVER_TERMS = [
+    re.compile(p, re.IGNORECASE) for p in (
+        r"may be used for research,? teaching,? and private study purposes",
+        r"any substantial or systematic reproduction",
+        r"the publisher does not give any warranty",
+        r"full terms and conditions of use",
+    )
+]
 _COVER_PATTERNS = [
     re.compile(p, re.IGNORECASE) for p in (
         r"this article was downloaded by",
@@ -71,9 +90,6 @@ _COVER_PATTERNS = [
         r"email alerts\s*:",
         r"subscriptions\s*:",
         r"reprints\s*:",
-        r"permissions\s*:",
-        r"downloaded from",
-        r"terms and conditions",
     )
 ]
 _COVER_MIN_HITS = 2
@@ -305,11 +321,23 @@ def _row_text(ws: Sequence[Dict[str, Any]]) -> str:
 
 
 def is_cover_page(text: str, n_words: int) -> bool:
-    """出版平台附加的封面頁（Taylor & Francis、JSTOR、ResearchGate、SAGE 等）。"""
+    """出版平台附加的封面頁（Taylor & Francis、JSTOR、ResearchGate、SAGE 等）。
+
+    弱字樣（permissions:、downloaded from、terms and conditions）論文首頁也會出現，
+    只計入總數，不能單獨成立。
+    """
     if n_words > _COVER_MAX_WORDS:
         return False
-    hits = sum(1 for p in _COVER_PATTERNS if p.search(text))
-    return hits >= _COVER_MIN_HITS
+    strong = sum(1 for p in _COVER_PATTERNS if p.search(text))
+    weak = sum(1 for p in _COVER_WEAK if p.search(text))
+    return strong >= 1 and strong + weak >= _COVER_MIN_HITS
+
+
+def is_cover_terms_page(text: str, n_words: int) -> bool:
+    """接在封面之後的使用條款頁（Taylor & Francis 舊式封面的第 2 頁）。"""
+    if n_words > 2 * _COVER_MAX_WORDS:
+        return False
+    return sum(1 for p in _COVER_TERMS if p.search(text)) >= _COVER_MIN_HITS
 
 
 def line_number_words(words: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -358,21 +386,36 @@ def _vertical_runs(words: Sequence[Dict[str, Any]]) -> List[List[Dict[str, Any]]
 # ── 主函式 ──────────────────────────────────────────────────────────────────
 
 
+def body_font_size(words: Sequence[Dict[str, Any]]) -> Optional[float]:
+    """正文字級：詞高（0.5pt 級距）依字數加權的眾數。"""
+    sizes: Dict[float, int] = {}
+    for w in words:
+        b = round(_h(w) * 2) / 2
+        sizes[b] = sizes.get(b, 0) + len(w.get("text", ""))
+    return max(sizes, key=lambda k: sizes[k]) if sizes else None
+
+
 def analyze_page(
-    words: Sequence[Dict[str, Any]], page_bbox: BBox, *, page_index: int = 0, n_pages: int = 1
+    words: Sequence[Dict[str, Any]], page_bbox: BBox, *, page_index: int = 0, n_pages: int = 1,
+    after_cover: bool = False,
 ) -> PageLayout:
     """依詞的位置判定一頁的版面。
 
     words：pdfplumber extract_words 的結果（需含 upright）。
     page_bbox：頁面的 (x0, top, x1, bottom)。
+    after_cover：前一頁是平台封面（第 2 頁可能是封面的使用條款頁）。
     """
     px0, ptop, px1, pbottom = page_bbox
     width, height = px1 - px0, pbottom - ptop
     layout = PageLayout()
 
-    # 1. 封面頁（只看第 1 頁，且之後還有頁）
+    # 1. 封面頁（只看第 1 頁，且之後還有頁；封面之後的使用條款頁也算）
     if page_index == 0 and n_pages > 1 and words:
         if is_cover_page(_row_text(words), len(words)):
+            layout.cover = True
+            return layout
+    if after_cover and page_index == 1 and n_pages > 2 and words:
+        if is_cover_terms_page(_row_text(words), len(words)):
             layout.cover = True
             return layout
 
@@ -402,7 +445,13 @@ def analyze_page(
         body = [w for w in body if id(w) not in ids]
 
     # 4. 欄間
-    gutters, ambiguous = find_gutters(body, width, px0)
+    # 欄間只看正文字級的詞：圖內小字的排列（並排小圖、座標軸）不構成分欄
+    # （分區仍用全部的詞：小字的全寬圖說要能判為全寬列）
+    size = body_font_size(body)
+    main = body
+    if size is not None:
+        main = [w for w in body if round(_h(w) * 2) / 2 >= size - _SMALL_FONT_DELTA]
+    gutters, ambiguous = find_gutters(main, width, px0)
     layout.ambiguous = ambiguous
     if not gutters:
         layout.regions = [Region("full", page_bbox)]
@@ -511,3 +560,79 @@ __all__ = [
     "BBox", "Region", "PageLayout", "analyze_page", "find_gutters", "group_rows",
     "split_fragments", "is_cover_page", "line_number_words", "contains_center", "in_any",
 ]
+
+
+# ── 掃描檔 ──────────────────────────────────────────────────────────────────
+# 本工具只處理可直接複製文字與插圖的 PDF（維護者 2026-12-12 決定）。
+# 判定：抽樣頁中過半符合任一條件即為掃描檔
+#   1. 隱形文字（text render mode 3，多為 OCR 文字層）占文字物件 ≥80%
+#   2. 單一圖片覆蓋頁面 ≥80%，且該頁文字少於 200 字元（只剩浮水印）
+# 不單用「整頁大圖」：有底圖或海報式版面的原生 PDF 會被誤排。
+_SCAN_INVISIBLE_SHARE = 0.8
+_SCAN_IMAGE_COVER = 0.8
+_SCAN_MAX_CHARS = 200
+_INVISIBLE_RENDER_MODE = 3
+
+
+def scan_sample_pages(n_pages: int) -> List[int]:
+    """抽樣頁（0-based）：第 2 頁、中間頁、倒數第 2 頁；頁數不足時取現有頁。"""
+    if n_pages <= 0:
+        return []
+    if n_pages <= 2:
+        return list(range(n_pages))
+    return sorted({1, n_pages // 2, n_pages - 2})
+
+
+def page_looks_scanned(page) -> bool:
+    """pypdfium2 的 PdfPage 是否像掃描頁。"""
+    import pypdfium2.raw as pdfium_c
+
+    w, h = page.get_size()
+    area = max(w * h, 1.0)
+    text_objs = invisible = 0
+    big_image = False
+    for obj in page.get_objects():
+        if obj.type == pdfium_c.FPDF_PAGEOBJ_TEXT:
+            text_objs += 1
+            if pdfium_c.FPDFTextObj_GetTextRenderMode(obj.raw) == _INVISIBLE_RENDER_MODE:
+                invisible += 1
+        elif obj.type == pdfium_c.FPDF_PAGEOBJ_IMAGE:
+            left, bottom, right, top = obj.get_bounds()
+            iw = max(0.0, min(right, w) - max(left, 0.0))
+            ih = max(0.0, min(top, h) - max(bottom, 0.0))
+            if iw * ih >= _SCAN_IMAGE_COVER * area:
+                big_image = True
+    if text_objs and invisible / text_objs >= _SCAN_INVISIBLE_SHARE:
+        return True
+    if big_image:
+        tp = page.get_textpage()
+        try:
+            chars = len("".join(tp.get_text_range().split()))
+        finally:
+            tp.close()
+        return chars < _SCAN_MAX_CHARS
+    return False
+
+
+def is_scanned_pdf(pdf_path) -> bool:
+    """抽樣頁過半像掃描頁 → 掃描檔。無法判定（缺 pypdfium2、開檔失敗）時回 False。"""
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:  # pragma: no cover - pypdfium2 隨 pdfplumber 安裝
+        return False
+    try:
+        doc = pdfium.PdfDocument(str(pdf_path))
+    except Exception:
+        return False
+    try:
+        idx = scan_sample_pages(len(doc))
+        votes = 0
+        for i in idx:
+            page = doc[i]
+            try:
+                votes += page_looks_scanned(page)
+            finally:
+                page.close()
+        return bool(idx) and votes * 2 > len(idx)
+    finally:
+        doc.close()

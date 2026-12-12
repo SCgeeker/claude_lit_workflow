@@ -20,7 +20,9 @@ run       逐份計算連續率與保留率，可與基準比較
 指標
 ----
 參照句：pdfium 的 PDF 內嵌文字流中的完整句子（8–60 詞、以英文字母為主），每份取前 --pages 頁。
-連續率：參照句在抽取結果中連續出現的比例（忽略大小寫、空白與標點）。
+連續率：參照句在抽取結果中連續出現的比例（忽略大小寫、空白、標點與數字）。
+掃描檔（含 OCR 文字層）不在工具範圍內，新舊版都以同一規則排除，不計入統計。
+舊版沒有 extract_pdf 時抽整份，再依頁碼區段表只留前 --pages 頁，比對範圍與新版一致。
 保留率：參照句通過 grounding（ground_card 判定不是 erase）的比例。
 """
 
@@ -57,9 +59,16 @@ _NORM = re.compile(r"[\W_]+", re.UNICODE)
 # ── 指標 ────────────────────────────────────────────────────────────────────
 
 
+_DIGITS = re.compile(r"\d+")
+
+
 def normalize(text: str) -> str:
-    """忽略大小寫、空白與標點（含連字號），供連續率比對。"""
-    return _NORM.sub("", text.replace("\u00ad", "").replace("\ufffe", "")).lower()
+    """忽略大小寫、空白、標點（含連字號）與數字，供連續率比對。
+
+    數字不比：稿件行號在 PDF 文字流中會夾進參照句，比進去會讓連續率失真。
+    """
+    text = text.replace("\u00ad", "").replace("\ufffe", "")
+    return _NORM.sub("", _DIGITS.sub("", text)).lower()
 
 
 def reference_sentences(page_texts: Iterable[str], min_words: int = 8, max_words: int = 60) -> List[str]:
@@ -112,6 +121,20 @@ def score(sentences: Sequence[str], extracted: str) -> Dict[str, float]:
     return {"continuity": cont / n, "retention": kept / n, "n": n}
 
 
+def pages_subset(text: str, page_map, max_pages: int) -> str:
+    """依頁碼區段表只留前 max_pages 頁的文字（正文與旁文都算）。"""
+    if not page_map or isinstance(page_map[0], int):
+        starts = [(s, i) for i, s in enumerate(page_map or [0], 1)]
+    else:
+        starts = list(page_map)
+    keep = []
+    for k, (start, page) in enumerate(starts):
+        end = starts[k + 1][0] if k + 1 < len(starts) else len(text)
+        if page <= max_pages:
+            keep.append(text[start:end])
+    return "".join(keep)
+
+
 def layout_label(layouts) -> str:
     cols = [lay.columns for lay in layouts if not lay.cover]
     if not cols:
@@ -126,12 +149,17 @@ def layout_label(layouts) -> str:
 def evaluate_pdf(pdf_path: Path, max_pages: int = 6) -> Dict[str, Any]:
     from claude_lit.api import zotero as z
 
+    from claude_lit.api.pdf_layout import is_scanned_pdf
+
+    if is_scanned_pdf(pdf_path):  # 範圍外：不計入統計（新舊版同一規則）
+        return {"n": 0, "skipped": "scanned"}
     sentences = reference_sentences(pdfium_pages(pdf_path, max_pages))
-    try:
+    if hasattr(z, "extract_pdf"):
         res = z.extract_pdf(pdf_path, max_pages=max_pages)
         text, warnings, layouts = res.text, res.warnings, res.layouts
-    except AttributeError:  # 舊版只有 extract_pages：仍可產生基準
-        text, _ = z.extract_pages(pdf_path)
+    else:  # 舊版只有 extract_pages：抽整份後只留前 max_pages 頁，比對範圍與新版一致
+        full, page_map = z.extract_pages(pdf_path)
+        text = pages_subset(full, page_map, max_pages)
         warnings, layouts = [], []
     out = score(sentences, text)
     out.update(
@@ -280,7 +308,10 @@ def _group_stats(results: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def summarize(results: List[Dict[str, Any]], baseline: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    summary: Dict[str, Any] = {"all": _group_stats(results)}
+    summary: Dict[str, Any] = {
+        "all": _group_stats(results),
+        "skipped_scanned": sum(1 for r in results if r.get("skipped") == "scanned"),
+    }
     for field in ("item_type", "source", "article_type", "layout"):
         groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         for r in results:

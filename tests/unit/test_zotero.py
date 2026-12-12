@@ -10,7 +10,8 @@ from pathlib import Path
 import pytest
 
 import claude_lit.api.zotero as zmod
-from claude_lit.api.errors import LLMGenerationError, ZoteroError
+from claude_lit.api import pdf_layout
+from claude_lit.api.errors import ExtractionError, LLMGenerationError, ZoteroError
 from claude_lit.api.models import (
     HighlightGuideRequest,
     SlideRequest,
@@ -1149,3 +1150,144 @@ class TestLayoutAwareExtraction:
             llm=FakeLLM(LLM_OUT),
         ) if (tmp_path / "x.pdf").write_bytes(b"%PDF") or True else None
         assert "第 2 頁版面無法可靠判定" in res.warnings
+
+
+class TestLayoutRegressionsFromLocalCheck:
+    """PR #6 本機檢查回報：單欄頁的圖被當成分欄、論文首頁被誤判為封面。"""
+
+    BODY1 = ["Filler sentence number {} keeps the page realistic and long enough for wrapping.".format(i)
+             for i in range(8)] + ["The IPE consistently matches the fine-grained structure of human"]
+    BODY2 = ["judgments about tower stability across all of the conditions we tested.",
+             "We therefore treat simulation as a plausible account of physical reasoning."]
+    CAPTION = ["Model predictions plotted against participant judgments for all",
+               "towers. The IPE correlates strongly with participants' predictions."]
+
+    def _pdf(self, tmp_path):
+        size = 11
+        p1 = [(60, 740 - i * 24, t, size) for i, t in enumerate(self.BODY1)]
+        p2 = [(60, 740 - i * 24, t, size) for i, t in enumerate(self.BODY2)]
+        y = 680
+        for k in range(8):  # 並排小字圖（座標軸刻度）
+            p2.append((70, y, "0 200 400 600px", 6))
+            p2.append((250, y, f"c{k} a b d", 6))
+            p2.append((420, y, "0 200 400 600px", 6))
+            y -= 9
+        p2.append((60, y - 10, "Figure 2", size, "F2"))
+        p2 += [(60, y - 26 - i * 14, t, size) for i, t in enumerate(self.CAPTION)]
+        p2 += [(60, y - 80 - i * 20, f"Closing sentence number {i} keeps the page realistic.", size)
+               for i in range(12)]
+        pdf = tmp_path / "figure_single.pdf"
+        _make_pdf(pdf, [p1, p2])
+        return pdf
+
+    def test_small_figure_text_not_columns_and_cross_page_sentence_exact(self, tmp_path):
+        pdf = self._pdf(tmp_path)
+        res = zmod.extract_pdf(pdf)
+        assert [lay.columns for lay in res.layouts] == [1, 1]
+        flat = " ".join(res.text.split())
+        main = flat.split("Closing sentence number 11 keeps the page realistic.")[0]
+        assert "600px" not in main and "Model predictions plotted" not in main
+        out = ("===候選===\n原文：The IPE consistently matches the fine-grained structure of human judgments "
+               "about tower stability across all of the conditions we tested.\n類型：finding\n理由：x\n")
+        g = zmod.generate_highlight_guide(
+            HighlightGuideRequest(pdf=pdf, output_path=tmp_path / "hl.md"), llm=FakeLLM(out))
+        assert g.candidates[0].verdict == "EXACT" and g.candidates[0].page == 1
+
+    @pytest.mark.parametrize("first_page", [
+        "Permissions: journals.permissions@oup.com Downloaded from https://academic.oup.com",
+        "Terms and Conditions apply. Downloaded from journals.sagepub.com Permissions: sagepub.com",
+    ])
+    def test_weak_cover_phrases_alone_not_cover(self, first_page):
+        assert not pdf_layout.is_cover_page(first_page, 300)
+        assert pdf_layout.is_cover_page(first_page + " To cite this article: X", 300)
+
+    def test_cover_warned_and_tf_terms_page_excluded(self, tmp_path):
+        cover = [(50, 740, "To cite this article: A. Author (2019) A study, Journal of Stuff"),
+                 (50, 720, "Submit your article to this journal"),
+                 (50, 700, "View related articles")]
+        terms = [(50, 740 - i * 14, t) for i, t in enumerate([
+            "Full terms and conditions of use: http://www.tandfonline.com/page/terms",
+            "This article may be used for research, teaching, and private study purposes.",
+            "Any substantial or systematic reproduction, redistribution, reselling, loan",
+            "The publisher does not give any warranty express or implied.",
+        ])]
+        body = [(50, 740 - i * 12, t) for i, t in enumerate(_wrap_words(LEFT, 90))]
+        pdf = tmp_path / "tf.pdf"
+        _make_pdf(pdf, [cover, terms, body, body])
+        res = zmod.extract_pdf(pdf)
+        assert "private study purposes" not in res.text
+        assert zmod.page_of(res.text.index("Prior to"), res.page_map) == 3
+        assert any("第 1、2 頁判定為出版平台封面" in w for w in res.warnings)
+
+
+def _make_scan_pdf(path: Path, n_pages: int, *, invisible: bool, image: bool, lines=None):
+    """模擬掃描檔：整頁圖片（1×1 灰階放大）＋文字（invisible=True 為 OCR 隱形文字層，3 Tr）。"""
+    lines = lines if lines is not None else [(50, 740 - i * 12, t) for i, t in enumerate(_wrap_words(LEFT, 90))]
+    objs = ["<< /Type /Catalog /Pages 2 0 R >>", None,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray "
+            "/BitsPerComponent 8 /Length 1 >>\nstream\n\x80\nendstream"]
+    kids = []
+    for _ in range(n_pages):
+        ops = "q 612 0 0 792 0 0 cm /Im1 Do Q " if image else ""
+        ops += " ".join(f"BT /F1 9 Tf {'3 Tr ' if invisible else ''}{x} {y} Td ({t}) Tj ET" for x, y, t in lines)
+        objs.append(f"<< /Length {len(ops)} >>\nstream\n{ops}\nendstream")
+        content = len(objs)
+        objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {content} 0 R "
+                    "/Resources << /Font << /F1 3 0 R >> /XObject << /Im1 4 0 R >> >> >>")
+        kids.append(f"{len(objs)} 0 R")
+    objs[1] = f"<< /Type /Pages /Kids [{' '.join(kids)}] /Count {len(kids)} >>"
+    out, offsets = b"%PDF-1.4\n", []
+    for i, o in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n{o}\nendobj\n".encode("latin-1")
+    xref = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
+    out += b"".join(f"{o:010d} 00000 n \n".encode() for o in offsets)
+    out += f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF".encode()
+    path.write_bytes(out)
+
+
+class TestScannedPdfRejected:
+    """維護者決定（2026-12-12）：只處理可直接複製文字的 PDF，掃描檔停止處理並報錯。"""
+
+    def test_ocr_invisible_text_layer_rejected(self, tmp_path):
+        pdf = tmp_path / "ocr.pdf"
+        _make_scan_pdf(pdf, 5, invisible=True, image=True)
+        assert pdf_layout.is_scanned_pdf(pdf)
+        with pytest.raises(ExtractionError, match="掃描檔"):
+            zmod.extract_pdf(pdf)
+
+    def test_full_page_image_with_only_watermark_rejected(self, tmp_path):
+        pdf = tmp_path / "image_only.pdf"
+        _make_scan_pdf(pdf, 4, invisible=False, image=True,
+                       lines=[(50, 20, "This content downloaded from 140.112.1.1 on Tue, 12 May 2020")])
+        assert pdf_layout.is_scanned_pdf(pdf)
+
+    def test_native_pdf_with_background_image_kept(self, tmp_path):
+        pdf = tmp_path / "poster.pdf"
+        _make_scan_pdf(pdf, 4, invisible=False, image=True)
+        assert not pdf_layout.is_scanned_pdf(pdf)
+        assert "Prior to" in zmod.extract_pdf(pdf).text
+
+    def test_native_pdf_kept(self, tmp_path):
+        pdf = tmp_path / "native.pdf"
+        _make_scan_pdf(pdf, 3, invisible=False, image=False)
+        assert not pdf_layout.is_scanned_pdf(pdf)
+
+    def test_sample_pages(self):
+        assert pdf_layout.scan_sample_pages(1) == [0]
+        assert pdf_layout.scan_sample_pages(10) == [1, 5, 8]
+
+
+def test_small_full_width_caption_below_two_columns_not_split(tmp_path):
+    """小字的全寬圖說不參與欄間判定，但仍要判為全寬列，不被欄間切開。"""
+    lines = _columns([LEFT, RIGHT], [50, 320])
+    cap = ("Figure 1. Bilingual participants verified pictures faster when the orientation matched "
+           "the sentence, and the advantage was reliable across all conditions tested here.")
+    lines += [(50, 520 - i * 9, t, 7) for i, t in enumerate(_wrap_words(cap, 120))]
+    pdf = tmp_path / "small_caption.pdf"
+    _make_pdf(pdf, [lines])
+    flat, _, _ = _flat(pdf)
+    assert " ".join(cap.split()) in flat
+    assert " ".join(LEFT.split()) in flat and " ".join(RIGHT.split()) in flat

@@ -94,3 +94,23 @@ def test_evaluate_synthetic_pdf(tmp_path):
     _make_pdf(pdf, [left + right])
     res = E.evaluate_pdf(pdf, 6)
     assert res["n"] > 0 and res["continuity"] == 1.0 and res["layout"] == "multi"
+
+
+def test_normalize_ignores_line_numbers():
+    assert E.normalize("Readers 12 construct 13 situation") == E.normalize("Readers construct situation")
+
+
+def test_pages_subset_keeps_main_and_aside_of_first_pages():
+    text = "p1\n\np2\n\np3\n\nhead1\n\nhead3"
+    page_map = [(0, 1), (4, 2), (8, 3), (12, 1), (19, 3)]
+    assert E.pages_subset(text, page_map, 2) == "p1\n\np2\n\nhead1\n\n"
+
+
+def test_scanned_pdf_skipped(tmp_path):
+    from tests.unit.test_zotero import _make_scan_pdf
+
+    pdf = tmp_path / "scan.pdf"
+    _make_scan_pdf(pdf, 4, invisible=True, image=True)
+    res = E.evaluate_pdf(pdf, 6)
+    assert res == {"n": 0, "skipped": "scanned"}
+    assert E.summarize([dict(res, path="x")])["skipped_scanned"] == 1

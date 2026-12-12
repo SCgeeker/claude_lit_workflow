@@ -42,7 +42,7 @@ from .models import (
     ZoteroCardsRequest,
     ZoteroCardsResult,
 )
-from .pdf_layout import PageLayout, analyze_page, contains_center, find_gutters, in_any
+from .pdf_layout import PageLayout, analyze_page, contains_center, find_gutters, in_any, is_scanned_pdf
 from .progress import ProgressCallback, ProgressEvent
 
 logger = logging.getLogger("claude_lit_workflow.api.zotero")
@@ -455,9 +455,12 @@ def _body_size(page, remove: set) -> Optional[float]:
     return sizes.most_common(1)[0][0] if sizes else None
 
 
-def page_layout(page, page_index: int = 0, n_pages: int = 1) -> PageLayout:
+def page_layout(page, page_index: int = 0, n_pages: int = 1, after_cover: bool = False) -> PageLayout:
     words = page.extract_words(x_tolerance=_X_TOLERANCE)
-    return analyze_page(words, tuple(float(v) for v in page.bbox), page_index=page_index, n_pages=n_pages)
+    return analyze_page(
+        words, tuple(float(v) for v in page.bbox),
+        page_index=page_index, n_pages=n_pages, after_cover=after_cover,
+    )
 
 
 def page_text(
@@ -517,14 +520,22 @@ def extract_pdf(pdf_path: Path, max_pages: Optional[int] = None) -> ExtractedPDF
     跨頁的句子因此不會被頁首或圖說切斷。頁碼區段表記錄每段文字的起點與所屬頁碼，
     旁文雖排在全文末，仍對應回原頁；封面頁沒有文字，但不影響其他頁的頁碼。
     max_pages：只抽前幾頁（評估腳本用）。
+    掃描檔（含加了 OCR 文字層者）直接報錯，不輸出品質不明的結果。
     """
     import pdfplumber
 
+    if is_scanned_pdf(pdf_path):
+        raise ExtractionError(
+            "這是掃描檔，本工具只處理可直接複製文字的 PDF",
+            hint="請改用出版社的原生 PDF；OCR 文字層的品質無法保證逐字比對",
+        )
     try:
         with pdfplumber.open(str(pdf_path)) as pdf:
             pages = list(pdf.pages)[:max_pages] if max_pages else list(pdf.pages)
             n = len(pdf.pages)
-            layouts = [page_layout(p, i, n) for i, p in enumerate(pages)]
+            layouts: List[PageLayout] = []
+            for i, p in enumerate(pages):
+                layouts.append(page_layout(p, i, n, after_cover=bool(layouts) and layouts[-1].cover))
             heads = running_heads(pages)
             parts = [page_text(p, heads[i], layouts[i]) for i, p in enumerate(pages)]
     except Exception as e:
@@ -547,6 +558,9 @@ def extract_pdf(pdf_path: Path, max_pages: Optional[int] = None) -> ExtractedPDF
             add(aside, i)
 
     warnings: List[str] = []
+    covers = [i for i, lay in enumerate(layouts, 1) if lay.cover]
+    if covers:
+        warnings.append(f"第 {_page_list(covers)} 頁判定為出版平台封面，未納入正文")
     unsure = [i for i, lay in enumerate(layouts, 1) if lay.ambiguous]
     if unsure:
         warnings.append(
@@ -820,7 +834,7 @@ def generate_highlight_guide(
     full_text, page_starts = extracted.text, extracted.page_map
     warnings.extend(extracted.warnings)
     if len(full_text.strip()) < 200:
-        raise ExtractionError("PDF 幾乎沒有可抽取的文字", hint="可能是掃描檔，請先在 Zotero 做 OCR")
+        raise ExtractionError("PDF 幾乎沒有可抽取的文字", hint="可能是掃描檔；本工具只處理可直接複製文字的 PDF")
     if len(full_text) > _GUIDE_MAX_CHARS:
         warnings.append(f"全文超過 {_GUIDE_MAX_CHARS} 字元，只就前段挑選候選")
 
