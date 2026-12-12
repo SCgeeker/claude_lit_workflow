@@ -24,4 +24,4 @@ PR 3（`add-zotero-reading-flow`）實測時，Beller-2025 的畫線候選三次
   - 標籤與說明同行（`Figure 1. 說明…`）不會命中，以免誤抓以「Figure 3 illustrates…」開頭的正文。
   - 標題後的表格內容不會一起移走。
   - 旁文排在全文末，超過 120000 字元的長文送進 prompt 時，旁文可能被截掉（比對仍用全文）。
-- 依賴：以 `add-zotero-reading-flow` 為基底（該 change 尚未 archive）。
+- 規格：以 `MODIFIED` 修改 `add-zotero-reading-flow` 的「旁文不切斷正文」（旁文由「該區域正文之後」改為「全文末」，並納入圖表標題與頁首頁尾）。須在 `add-zotero-reading-flow` archive 之後再 archive 本 change。
