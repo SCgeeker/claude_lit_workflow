@@ -7,7 +7,7 @@ CLI 與 MCP server 共用同一組介面定義。
 
 from enum import Enum
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -43,14 +43,16 @@ class OutputFormat(str, Enum):
 
 
 class SlideRequest(BaseModel):
-    """投影片生成請求。內容來源：topic / pdf / url / from_kb / content 至少一項；
-    pdf、url、from_kb 互斥。"""
+    """投影片生成請求。內容來源：topic / pdf / url / from_kb / zotero_item / content 至少一項；
+    pdf、url、from_kb、zotero_item 互斥。"""
 
     topic: Optional[str] = None
     pdf: Optional[Path] = None
     url: Optional[str] = None
     from_kb: Optional[int] = None
+    zotero_item: Optional[str] = None  # Zotero item key / zotero://select 連結 / citekey
     content: Optional[str] = None  # 直接提供的原始內容（呼叫端已抽取）
+    zotero_note: bool = False  # 生成後把簡報摘要存成該書目的 Zotero 子筆記（需 zotero_item）
 
     style: SlideStyle = SlideStyle.modern_academic
     detail: DetailLevel = DetailLevel.standard
@@ -66,11 +68,15 @@ class SlideRequest(BaseModel):
 
     @model_validator(mode="after")
     def _check_sources(self):
-        exclusive = [s for s in (self.pdf, self.url, self.from_kb) if s is not None]
+        exclusive = [
+            s for s in (self.pdf, self.url, self.from_kb, self.zotero_item) if s is not None
+        ]
         if len(exclusive) > 1:
-            raise ValueError("pdf、url、from_kb 只能擇一使用")
-        if not any((self.topic, self.pdf, self.url, self.from_kb, self.content)):
-            raise ValueError("請提供內容來源：topic、pdf、url、from_kb 或 content")
+            raise ValueError("pdf、url、from_kb、zotero_item 只能擇一使用")
+        if not any((self.topic, self.pdf, self.url, self.from_kb, self.zotero_item, self.content)):
+            raise ValueError("請提供內容來源：topic、pdf、url、from_kb、zotero_item 或 content")
+        if self.zotero_note and not self.zotero_item:
+            raise ValueError("zotero_note 需要 zotero_item（才知道筆記要掛在哪個書目下）")
         return self
 
 
@@ -85,6 +91,9 @@ class SlideResult(BaseModel):
     provider_used: str
     model_used: Optional[str] = None
     preview: str = ""
+    zotero_item_key: Optional[str] = None
+    zotero_note_key: Optional[str] = None  # zotero_note=True 時寫入的子筆記 key
+    zotero_note_updated: bool = False      # True = 覆寫了上次生成、未被編輯的筆記
     warnings: List[str] = []
 
 
@@ -139,6 +148,80 @@ class ZettelResult(BaseModel):
     grounded: int = 0   # 通過 grounding 而寫入的正常卡片數
     erased: int = 0     # grounding 定位不到而抹除的卡片數
     flagged: int = 0    # CJK 不可驗證、隔離待審的卡片數
+    warnings: List[str] = []
+
+
+class HighlightGuideRequest(BaseModel):
+    """畫線候選提示請求：列出值得在 Zotero reader 畫線的原文段落。
+
+    來源：pdf 或 zotero_item 恰一項。zotero_note=True 時把提示存成 Zotero 子筆記，
+    閱讀時可在 reader 側欄對照。
+    """
+
+    pdf: Optional[Path] = None
+    zotero_item: Optional[str] = None
+    language: Language = Language.chinese
+    max_candidates: int = Field(20, ge=3, le=60)
+    zotero_note: bool = False
+    output_path: Optional[Path] = None
+    custom_requirements: Optional[str] = None
+
+    provider: str = "auto"
+    model: Optional[str] = None
+    selection_strategy: str = "balanced"
+
+    @model_validator(mode="after")
+    def _check_sources(self):
+        if (self.pdf is None) == (self.zotero_item is None):
+            raise ValueError("內容來源：pdf、zotero_item 必須恰好提供一項")
+        if self.zotero_note and not self.zotero_item:
+            raise ValueError("zotero_note 需要 zotero_item")
+        return self
+
+
+class HighlightCandidate(BaseModel):
+    quote: str            # 原文 raw span（grounding 後）
+    page: Optional[int] = None
+    category: str = ""
+    reason: str = ""
+    verdict: str = ""     # grounding verdict
+
+
+class HighlightGuideResult(BaseModel):
+    output_file: Optional[str] = None
+    topic: str
+    candidates: List[HighlightCandidate]
+    erased: int = 0       # 原文定位不到而丟棄的候選數
+    provider_used: str
+    zotero_item_key: Optional[str] = None
+    zotero_note_key: Optional[str] = None
+    zotero_note_updated: bool = False
+    warnings: List[str] = []
+
+
+class ZoteroCardsRequest(BaseModel):
+    """依 Zotero reader 的實際畫線與筆記生成卡片（不經 LLM 改寫原文）。"""
+
+    zotero_item: str
+    output_dir: Optional[Path] = None   # 預設 output/zotero_cards/{citekey}/；可直接指向 vault 暫存區
+    cite_key: Optional[str] = None      # 覆寫自動解析的 citekey
+    annotation_types: List[str] = ["highlight", "underline", "note", "text"]
+    colors: Optional[List[str]] = None  # 只取這些顏色（名稱如 yellow 或 hex）；None = 全部
+    color_labels: Dict[str, str] = {}   # 顏色 → 語意標籤，如 {"yellow": "claim"}
+    force: bool = False                 # 覆寫已存在的卡片（預設保留人已編輯的檔案）
+
+
+class ZoteroCardsResult(BaseModel):
+    output_dir: str
+    index_file: str
+    card_files: List[str]
+    created: int = 0
+    updated: int = 0
+    skipped: int = 0       # 已存在而保留的卡片
+    cite_key: str
+    zotero_item_key: str
+    title: str = ""
+    orphans: List[str] = []  # 目錄中有、但 Zotero 已無對應標注的卡片
     warnings: List[str] = []
 
 

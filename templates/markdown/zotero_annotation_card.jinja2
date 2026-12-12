@@ -1,0 +1,16 @@
+---
+{{ frontmatter }}---
+
+{% if quote %}
+> {{ quote | replace("\n", "\n> ") }}
+
+{% endif %}
+— [{{ cite_key }}{% if page %}, p. {{ page }}{% endif %}]({{ open_link }})
+
+## 我的筆記
+{% if comment %}
+{{ comment }}
+{% endif %}
+
+## 連結
+- 文獻：[[{{ index_name }}]]

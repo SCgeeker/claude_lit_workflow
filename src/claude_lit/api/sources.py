@@ -93,7 +93,8 @@ def resolve_source(
             ) from e
         if result.get("truncated"):
             warnings.append(
-                f"PDF 內容已截斷（{result.get('char_count', '?')} → {max_chars} 字元）"
+                f"PDF 內容已截斷（正文 {result.get('original_char_count', '?')} 字元，"
+                f"只用前 {max_chars} 字元；後段內容不會進入生成）"
             )
         return SourceContent(
             content=result["full_text"],

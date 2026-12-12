@@ -73,9 +73,22 @@ Put any provider's API key in `.env`:
 | `uv run guide "request" --provider X` | Have a chosen LLM reply with the CLI command for your "request" |
 | `uv run slides --pdf paper.pdf` | Generate slides from a PDF |
 | `uv run zettel --pdf paper.pdf` | Generate atomic cards from a PDF |
+| `uv run slides --zotero ITEM --zotero-note` | Take the PDF from Zotero and save the slide summary as a Zotero note on that item |
+| `uv run zotero-lit highlights ITEM --note` | Highlight suggestions (verified verbatim against the PDF), saved as a Zotero note for the reader |
+| `uv run zotero-lit cards ITEM --out <vault inbox>` | Turn your Zotero reader highlights and comments into Markdown cards |
 | `uv run mcp-server` | Start the MCP server (stdio; `--transport http` for Streamable HTTP) |
 
 Full options: run `uv run <command> --help`, or `uv run guide` to print every option and style; behavior specs live in `openspec/`.
+
+## Zotero Reading Flow
+
+Highlight and comment in the Zotero reader first, then turn the annotations into cards. `ITEM` is a Zotero item key, a `zotero://select` link or a citekey; the PDF and citekey come straight from your local Zotero, with no `.bib` export.
+
+1. **Before reading**: `uv run zotero-lit highlights ITEM --note` lists passages worth highlighting. Every passage is matched verbatim against the PDF and dropped if not found; saved as a child note, it shows in the reader sidebar. For an overview, `uv run slides --zotero ITEM --zotero-note` saves the slide summary as a note too.
+2. **While reading**: highlight in the Zotero reader and write your thoughts in the annotation comment. Colors can carry meaning (e.g. yellow = claim).
+3. **After reading**: `uv run zotero-lit cards ITEM --out <vault inbox> --color-label yellow=claim`. One card per annotation: verbatim quote, page, a `zotero://open-pdf` link back to the reader, and your comment, plus a `{citekey}-index.md`. Re-runs keep existing cards (`--force` overwrites); cards whose annotation was deleted in Zotero are reported, not deleted. Re-running `--zotero-note` / `--note` overwrites the previous generated note only if you have not edited it; otherwise a new note is created.
+
+Setup: Zotero Settings → Advanced → enable "Allow other applications on this computer to communicate with Zotero". Writing notes needs a key: on Zotero 10+ run `uv run zotero-lit auth`; on older versions set `ZOTERO_API_KEY` + `ZOTERO_LIBRARY_ID` (see `.env.example`). Citekey order: Zotero's native field → `Citation Key:` in Extra → Better BibTeX → `Author-Year`. Card and index templates live in `templates/markdown/zotero_annotation_*.jinja2`.
 
 ## MCP Server
 
@@ -89,7 +102,7 @@ uv run mcp-server --transport http --port 8765     # Streamable HTTP (remote pla
 claude mcp add lit-workflow -- uv --directory /path/to/claude_lit_workflow run mcp-server
 ```
 
-Provides 5 tools (generate_slides / generate_zettel / check_setup / list_options / read_output), 6 resources (templates, styles, custom requirements, sanitized settings), and 2 prompts (fully rendered prompts). Generation runs on the server-side LLM; the API key stays in the server process and is never sent over the protocol. Long-running generation emits progress notifications (set client tool timeout ≥ 360s).
+Provides 7 tools (generate_slides / generate_zettel / zotero_highlight_guide / zotero_annotation_cards / check_setup / list_options / read_output), 6 resources (templates, styles, custom requirements, sanitized settings), and 2 prompts (fully rendered prompts). Generation runs on the server-side LLM; the API key stays in the server process and is never sent over the protocol. Long-running generation emits progress notifications (set client tool timeout ≥ 360s).
 
 ## Templates & Config (cwd Override)
 
