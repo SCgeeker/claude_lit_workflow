@@ -47,6 +47,7 @@ from .abstract_guide import (
     mask_spans,
     parse_refs,
     parse_section,
+    references_spans,
     section_at,
     section_index,
     split_labels,
@@ -810,6 +811,43 @@ def region_text(
     return main, aside
 
 
+_RULE_MIN_WIDTH = 30          # 腳註分隔線的寬度下限（pt）
+_RULE_MAX_SHARE = 0.5         # 與上限（相對所在區域寬度）；更寬的多為表格線
+_FOOTNOTE_TOP_SHARE = 0.35    # 分隔線須在頁面這個高度以下
+_FOOTNOTE_MARK = re.compile(r"[\d*∗†‡§¶]")
+_FOOTNOTE_INDENT = 15         # 標號與分隔線左端的水平距離上限（pt）
+
+
+def footnote_char_keys(page, layout: Optional[PageLayout] = None) -> set:
+    """腳註的字：短的水平分隔線以下、且以上標標號開頭的文字。
+
+    腳註字級與正文相同時無法用字級分辨，會插在跨頁的句子中間；移到旁文後句子才接得上。
+    """
+    keys: set = set()
+    boxes = [r.bbox for r in layout.regions] if layout and layout.regions else []
+    for rule in list(page.lines) + list(page.rects):
+        x0, x1, top, bottom = (float(rule[k]) for k in ("x0", "x1", "top", "bottom"))
+        if bottom - top > 2 or x1 - x0 < _RULE_MIN_WIDTH or top < float(page.height) * _FOOTNOTE_TOP_SHARE:
+            continue
+        center = {"x0": x0, "x1": x1, "top": top, "bottom": bottom}
+        box = next((b for b in boxes if contains_center(center, b)), tuple(float(v) for v in page.bbox))
+        if x1 - x0 > _RULE_MAX_SHARE * (box[2] - box[0]):
+            continue
+        below = [c for c in page.chars if (c.get("text") or "").strip() and float(c["top"]) >= top - 1
+                 and box[0] <= (float(c["x0"]) + float(c["x1"])) / 2 <= box[2]
+                 and (float(c["top"]) + float(c["bottom"])) / 2 <= box[3]]
+        if not below:
+            continue
+        first_top = min(float(c["top"]) for c in below)
+        size = Counter(_size_bucket(c) for c in below).most_common(1)[0][0]
+        band = [c for c in below if float(c["top"]) < first_top + size]
+        mark = min(band, key=lambda c: float(c["x0"]))
+        if first_top - top <= 2.5 * size and _FOOTNOTE_MARK.fullmatch(mark["text"]) \
+                and _size_bucket(mark) <= 0.85 * size and abs(float(mark["x0"]) - x0) <= _FOOTNOTE_INDENT:
+            keys.update(_char_key(c) for c in below)
+    return keys
+
+
 def _body_size(page, remove: set) -> Optional[float]:
     sizes = Counter(
         _size_bucket(c) for c in page.chars
@@ -922,8 +960,8 @@ def _check_undecodable(text: str) -> Optional[str]:
 def extract_pdf(pdf_path: Path, max_pages: Optional[int] = None) -> ExtractedPDF:
     """逐頁抽取 PDF 文字（版面感知），回傳全文、頁碼區段表與版面警告。
 
-    全文 = 各頁正文依序相接，之後才是各頁旁文（頁首頁尾、圖表標題、小字、側邊文字）。
-    跨頁的句子因此不會被頁首或圖說切斷。頁碼區段表記錄每段文字的起點與所屬頁碼，
+    全文 = 各頁正文依序相接，之後才是各頁旁文（頁首頁尾、圖表標題、腳註、小字、側邊文字）。
+    跨頁的句子因此不會被頁首、圖說或腳註切斷。頁碼區段表記錄每段文字的起點與所屬頁碼，
     旁文雖排在全文末，仍對應回原頁；封面頁沒有文字，但不影響其他頁的頁碼。
     max_pages：只抽前幾頁（評估腳本用）。
     掃描檔（含加了 OCR 文字層者）直接報錯，不輸出品質不明的結果。
@@ -944,6 +982,7 @@ def extract_pdf(pdf_path: Path, max_pages: Optional[int] = None) -> ExtractedPDF
             for i, p in enumerate(pages):
                 layouts.append(page_layout(p, i, n, after_cover=bool(layouts) and layouts[-1].cover))
             heads = running_heads(pages)
+            heads = [h | footnote_char_keys(p, lay) for h, p, lay in zip(heads, pages, layouts)]
             parts = [page_text(p, heads[i], layouts[i]) for i, p in enumerate(pages)]
             draft = detect_draft([page_signature(p.chars) for p in pages])
     except Exception as e:
@@ -1029,6 +1068,21 @@ def candidate_blocks(llm_output: str) -> List[str]:
     return [b for b in _CAND_SPLIT.split(llm_output)[1:] if b.strip(" \t\r\n*=")]
 
 
+_HAN = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_LINE = re.compile(r"^\s*[\"“(\[]?[A-Z][^\u4e00-\u9fff]{40,}$")
+# 「原文」後面漏了冒號、直接接西文引文；或接在上一段理由的同一行
+_BARE_QUOTE = re.compile(
+    r"(?P<pre>[^\n]{3})?原文(?:[^：:\n]{0,4}[：:])?\s*(?=[\"“(\[]?[A-Z][^\n\u4e00-\u9fff]{40})")
+
+
+def _split_inline_quotes(block: str) -> str:
+    """把漏了冒號或沒有換行的「原文」整理成獨立一行的「原文：」。"""
+    def fix(m):
+        pre = m.group("pre") or ""
+        return f"{pre}\n原文：" if pre else "原文："
+    return _BARE_QUOTE.sub(fix, block)
+
+
 def parse_highlight_candidates(llm_output: str) -> List[Dict[str, str]]:
     """解析 ===候選=== 區塊；欄位可跨行（續行併入上一欄）。
 
@@ -1055,12 +1109,17 @@ def parse_highlight_candidates(llm_output: str) -> List[Dict[str, str]]:
         fields: Dict[str, str] = {}
         preamble: List[str] = []
         current = None
-        for line in block.splitlines():
+        quote_first: Optional[bool] = None   # 這個區塊是否以原文起頭
+        for line in _split_inline_quotes(block).splitlines():
             matched = False
             for name, pat in _FIELD_PATS.items():
                 m = pat.match(line)
                 if m:
-                    if name in fields:  # 欄位重複 → 前一段結束
+                    if quote_first is None:
+                        quote_first = name == "quote" or bool(preamble)
+                    # 欄位重複 → 前一段結束。以原文起頭的區塊中，「原文」一定是新的一段：
+                    # 沒有原文的殘段要捨棄，不可把它的類型與理由配給下一段
+                    if name in fields or (name == "quote" and quote_first and fields):
                         emit(fields, preamble)
                         fields, preamble = {}, []
                     current = name
@@ -1069,7 +1128,11 @@ def parse_highlight_candidates(llm_output: str) -> List[Dict[str, str]]:
                     break
             if matched or not line.strip() or re.fullmatch(r"\s*[=*]+\s*", line):
                 continue  # 空行、只有等號或星號的裝飾線（如粗體分隔線殘留的 **）
-            if current:
+            if current == "reason" and _HAN.search(fields["reason"]) and _LATIN_LINE.match(line):
+                # 中文理由後面接一整行西文：漏了分隔線與標籤的下一段原文
+                emit(fields, preamble)
+                fields, preamble, current = {}, [line.strip()], None
+            elif current:
                 fields[current] = (fields[current] + " " + line.strip()).strip()
             else:
                 preamble.append(line.strip())
@@ -1153,11 +1216,10 @@ def snap_end(text: str, start: int, end: int) -> int:
     ahead = text[start:end + _SENTENCE_REACH]
     for m in stops(ahead):
         if m.start() >= len(span):
-            return end if re.search(r" {5}", ahead[len(span):m.start()]) else start + m.start() + 1
+            stop = start + m.start() + 1
+            crossed = after_heading(text, end, stop) > end   # 不跨越章節標題
+            return end if crossed or re.search(r" {5}", text[end:stop]) else stop
     return end
-
-
-_HAN = re.compile(r"[\u4e00-\u9fff]")
 
 
 def strip_model_note(quote: str) -> Optional[str]:
@@ -1167,16 +1229,23 @@ def strip_model_note(quote: str) -> Optional[str]:
     return head if len(head) >= 40 else None
 
 
+def _loose(text: str) -> str:
+    return "".join(ch for ch in text.lower() if ch.isalnum())
+
+
 def ground_candidates(
     raw: List[Dict[str, str]], full_text: str, page_starts, abstract: Optional[AbstractInfo] = None
 ) -> Tuple[List[HighlightCandidate], int, int, int]:
     """逐字比對候選段落：定位到者以原文 span 取代並標頁碼；定位不到者丟棄。
+    參考文獻不在比對範圍內。
 
     abstract 有定位時，摘要不在比對範圍內：內文有相同字句的候選定位到內文，只在摘要出現的丟棄。
     回傳 (保留候選（依原文順序）, 丟棄數, 中文無法驗證數, 抄自摘要而丟棄數)。
     """
     abstract = abstract or AbstractInfo()
-    full_text = mask_spans(full_text, abstract.spans)
+    refs = references_spans(full_text, page_starts)
+    ref_text = _loose("".join(full_text[a:b] for a, b in refs))
+    full_text = mask_spans(full_text, [*abstract.spans, *refs])
     sections = section_index(full_text)
     from_abstract = 0
     kept: List[Tuple[int, HighlightCandidate]] = []
@@ -1189,6 +1258,9 @@ def ground_candidates(
             g = ground_card(c["quote"], full_text)
         if (g.disposition != "keep" or not abstract.located) and abstract.contains(c["quote"]):
             from_abstract += 1
+            continue
+        if g.disposition != "keep" and ref_text and _loose(c["quote"])[:30] in ref_text:
+            erased += 1   # 參考文獻條目（含中文書目時會被當成「無法驗證」而保留）
             continue
         if g.disposition == "erase":
             erased += 1
@@ -1415,7 +1487,7 @@ def render_highlight_prompt(
     tpl_path = resolve_resource("templates/prompts/highlight_guide_template.jinja2")
     template = Template(tpl_path.read_text(encoding="utf-8"), trim_blocks=True)
     return template.render(
-        content=cut_spans(content, abstract.spans)[:_GUIDE_MAX_CHARS],
+        content=content[:_GUIDE_MAX_CHARS],
         title=title,
         abstract=abstract.sentences,
         need_labels=any(not s.roles for s in abstract.sentences),
@@ -1468,11 +1540,12 @@ def generate_highlight_guide(
         warnings.append("找不到摘要，候選直接由全文挑選")
     elif not abstract.located:
         warnings.append("無法在 PDF 中定位摘要：以 Zotero 的摘要為線索，並捨棄與它字句相同的候選")
-    if len(cut_spans(full_text, abstract.spans)) > _GUIDE_MAX_CHARS:
+    selectable = cut_spans(full_text, [*abstract.spans, *references_spans(full_text, page_starts)])
+    if len(selectable) > _GUIDE_MAX_CHARS:
         warnings.append(f"全文超過 {_GUIDE_MAX_CHARS} 字元，只就前段挑選候選")
 
     emit(ProgressEvent(stage="prompt", message="正在渲染提示詞..."))
-    prompt = render_highlight_prompt(request, full_text, title, abstract)
+    prompt = render_highlight_prompt(request, selectable, title, abstract)
 
     emit(ProgressEvent(stage="llm", message="正在挑選值得畫線的段落..."))
     if llm is None:

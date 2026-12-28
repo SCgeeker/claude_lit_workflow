@@ -14,6 +14,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from claude_lit.checkers.grounding_checker import ground_card
 
 from .models import AbstractSentence
+from .slide_input import _APPENDIX_HEADING, _REF_GUARD, _REFERENCES_HEADING
 
 Span = Tuple[int, int]
 
@@ -216,6 +217,9 @@ def _match_region(known: str, text: str, region: Span) -> Tuple[float, List[Span
         else:
             merged.append([s, e])
     merged = [r for r in merged if r[1] - r[0] >= _MIN_RUN]
+    longest = max(merged, key=lambda r: r[1] - r[0], default=None)
+    if longest and longest[1] - longest[0] >= 0.9 * len(needle):
+        merged = [longest]   # 摘要完整連續：其餘命中是引言重複的用語
     spans = [(region[0] + idx[s], region[0] + idx[e - 1] + 1) for s, e in merged]
     # 句末標點不在比對字元內，一併納入
     spans = [(s, e + len(re.match(r"[.!?。！？”\"')\]]*", text[e:]).group())) for s, e in spans]
@@ -316,6 +320,19 @@ def cut_spans(text: str, spans: Sequence[Span]) -> str:
     for s, e in sorted(spans, reverse=True):
         text = text[:s].rstrip() + "\n\n" + text[e:].lstrip()
     return text
+
+
+def references_spans(text: str, page_map) -> List[Span]:
+    """正文中參考文獻的範圍（規則同 slide_input.strip_references；其後的附錄與旁文不算）。"""
+    main_end = len(text)
+    if page_map and not isinstance(page_map[0], int):
+        main_end = next((s for i, (s, p) in enumerate(page_map) if p != i + 1), len(text))
+    heads = [m for m in _REFERENCES_HEADING.finditer(text, 0, main_end) if m.start() >= main_end * _REF_GUARD]
+    if not heads:
+        return []
+    start = heads[-1].start()
+    appendix = _APPENDIX_HEADING.search(text, heads[-1].end(), main_end)
+    return [(start, appendix.start() if appendix else main_end)]
 
 
 # ── 內文段落 ──────────────────────────────────────────────────────────────────

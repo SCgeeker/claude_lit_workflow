@@ -330,3 +330,98 @@ class TestQuoteEnds:
 def test_stray_punctuation_after_journal_heading_removed():
     got = ag.abstract_sentences(f"Purpose: {S1} Results: {S3} Conclusion: .{S4}")
     assert got[-1].text == S4
+
+
+class TestMissingSeparators:
+    """實測（Le-2026）：只有一個分隔線、部分「原文」漏冒號，理由整串錯配到下一段。"""
+
+    Q = [f"This is sentence number {w} and it is long enough to be a quotation." for w in ("one", "two", "three")]
+
+    def _pairs(self, out):
+        return [(c["quote"], c["reason"], c["refs"]) for c in zmod.parse_highlight_candidates(out)]
+
+    def _expected(self):
+        return [(q, f"理由{i}", f"A{i}") for i, q in enumerate(self.Q, 1)]
+
+    def test_bare_quote_label(self):
+        out = "===候選===\n" + "".join(
+            f"{'原文：' if i != 2 else '原文'}{q}\n類型：claim\n對應：A{i}\n理由：理由{i}\n" for i, q in enumerate(self.Q, 1))
+        assert self._pairs(out) == self._expected()
+
+    def test_quote_on_same_line_as_previous_reason(self):
+        out = "===候選===\n" + "".join(
+            f"原文{q}\n類型：claim\n對應：A{i}\n理由：理由{i}" + ("" if i == 1 else "\n") for i, q in enumerate(self.Q, 1))
+        assert self._pairs(out) == self._expected()
+
+    def test_unlabelled_quote_after_reason(self):
+        out = "===候選===\n原文：" + "".join(
+            f"{q}\n類型：claim\n對應：A{i}\n理由：理由{i}\n" for i, q in enumerate(self.Q, 1))
+        assert self._pairs(out) == self._expected()
+
+    def test_segment_without_quote_does_not_shift_reasons(self):
+        out = (f"===候選===\n原文：{self.Q[0]}\n理由：理由1\n類型：claim\n理由：沒有原文的理由\n"
+               f"原文：{self.Q[2]}\n理由：理由3\n")
+        assert [(c["quote"], c["reason"]) for c in zmod.parse_highlight_candidates(out)] == [
+            (self.Q[0], "理由1"), (self.Q[2], "理由3")]
+
+    def test_type_first_order_still_works(self):
+        out = "===候選===\n" + "".join(f"類型：claim\n原文：{q}\n理由：理由{i}\n" for i, q in enumerate(self.Q, 1))
+        assert [(c["quote"], c["reason"]) for c in zmod.parse_highlight_candidates(out)] == [
+            (q, f"理由{i}") for i, q in enumerate(self.Q, 1)]
+
+
+def test_references_not_selectable(tmp_path, monkeypatch):
+    ref = "Tse, C. S., Chan, Y. L., & Yap, M. J. (2023). The Chinese Lexicon Project 中文詞彙資料庫. Behavior Research."
+    ref2 = "Smith, J. (2001). Shape simulation during sentence reading. Journal of Memory, 12, 1-20."
+    text = TEXT + f"\nReferences\n{ref}\n{ref2}\nAppendix A\nEach picture was drawn by hand for this study."
+    res, prompt, _ = run(tmp_path, monkeypatch, "===候選===\n原文" + cand(ref)[len("===候選===\n原文："):]
+                         + cand(ref2, "A2") + cand(RESULT, "A3")
+                         + cand("Each picture was drawn by hand for this study.", "A2"), text=text)
+    assert [c.quote for c in res.candidates] == [RESULT, "Each picture was drawn by hand for this study."]
+    assert res.erased == 2 and "Tse, C. S." not in prompt and "drawn by hand" in prompt
+
+
+class TestFootnotes:
+    """實測（Le-2026）：腳註與正文同字級，插在跨頁句子中間。"""
+
+    def _page(self, tmp_path, mark_size=7.2, rule_width=144):
+        from tests.unit.test_zotero import _make_pdf
+        body = [(72, 760 - i * 24, f"Filler sentence number {i} keeps the page realistic.", 12) for i in range(18)]
+        body.append((72, 300, "We compared the model against one with main effects only \\(BF", 12))
+        note = [(72, 148, "4", mark_size), (78, 144, "We selected weakly informative priors to remain agnostic.", 12),
+                (72, 124, "They were the same in both experiments.", 12)]
+        p2 = [(72, 760, "= 0.05\\). The interaction was therefore not supported here.", 12)]
+        p2 += [(72, 730 - i * 24, f"Closing sentence number {i} keeps the page realistic.", 12) for i in range(12)]
+        pdf = tmp_path / "fn.pdf"
+        _make_pdf(pdf, [body + note, p2])
+        data = pdf.read_bytes()
+        rule = f"72 160 m {72 + rule_width} 160 l S".encode()
+        # 在第 1 頁內容尾端畫線（同時改 Length；xref 位移由 pdfminer 自行重建）
+        head, rest = data.split(b"endstream", 1)
+        n = int(__import__("re").search(rb"/Length (\d+)", head).group(1))
+        head = head.replace(b"/Length %d" % n, b"/Length %d" % (n + len(rule) + 1), 1).rstrip(b"\n")
+        pdf.write_bytes(head + b" " + rule + b"\nendstream" + rest)
+        return " ".join(zmod.extract_pages(pdf)[0].split())
+
+    def test_same_size_footnote_moved_aside(self, tmp_path):
+        text = self._page(tmp_path)
+        assert "main effects only (BF = 0.05). The interaction" in text
+        assert "We selected weakly" in text.split("Closing sentence number 11")[1]
+
+    @pytest.mark.parametrize("kw", [{"mark_size": 12}, {"rule_width": 460}])
+    def test_not_footnote_without_superscript_or_with_table_rule(self, tmp_path, kw):
+        text = self._page(tmp_path, **kw)
+        assert "We selected weakly" in text.split("Closing sentence number 0")[0]
+
+
+def test_quote_not_extended_across_heading():
+    text = "Mass nouns were rated lower than count nouns\nGeneral Discussion\nWe found an effect. It held."
+    q = "Mass nouns were rated lower than count nouns"
+    assert zmod.ground_candidates([{"quote": q}], text, [(0, 1)])[0][0].quote == q
+
+
+def test_long_overlap_in_introduction_kept_when_abstract_is_whole():
+    intro = "Participants responded faster when the pictured shape matched the implied shape in earlier work."
+    text = TEXT.replace("Introduction\n", f"Introduction\n{FILLER}{intro} {S4[:-1]} as well. ")
+    info = ag.find_abstract(text, [(0, 1), (text.index("Method\n"), 2)], ABSTRACT)
+    assert len(info.spans) == 1 and intro in ag.mask_spans(text, info.spans)
