@@ -14,7 +14,7 @@ Claude Lit Workflow 以 Zotero 為閱讀與筆記整理的起點：在 Zotero re
 
     uv run zotero-lit highlights ITEM --note
 
-列出值得畫線的原文段落（逐字比對 PDF），`--note` 存成該書目的 Zotero 筆記，閱讀時在 reader 側欄對照。
+列出值得畫線的原文段落（逐字比對 PDF）。以摘要為線索，從對應的內文段落挑選支撐摘要各句的句子，不選摘要本身；`--extra-share 0-1` 調整保留給摘要沒提到的內容的名額（預設 0.25），`--max` 調整總段數。`--note` 存成該書目的 Zotero 筆記，閱讀時在 reader 側欄對照。
 
 ## uv run slides --zotero — 簡報檔與摘要筆記
 

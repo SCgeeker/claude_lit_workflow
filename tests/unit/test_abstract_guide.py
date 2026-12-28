@@ -1,0 +1,239 @@
+# -*- coding: utf-8 -*-
+"""畫線候選以摘要為線索：定位摘要、標定角色、對應內文段落"""
+
+import pytest
+
+import claude_lit.api.zotero as zmod
+from claude_lit.api import abstract_guide as ag
+from claude_lit.api.errors import LLMGenerationError
+from claude_lit.api.models import HighlightGuideRequest
+
+S1 = "Readers are thought to simulate the shape of objects while they comprehend sentences."
+S2 = "We tested this proposal with a sentence-picture verification task (cf. Smith et al. 2001)."
+S3 = "Participants responded faster when the pictured shape matched the implied shape."
+S4 = "These findings support perceptual accounts of language comprehension."
+ABSTRACT = " ".join([S1, S2, S3, S4])
+
+GAP = "No study has yet examined whether shape is represented when it is only implied."
+DESIGN = "Each sentence implied one of two shapes, so that every picture served as its own control."
+RESULT = "Matching trials were 41 ms faster than mismatching trials, F(1, 40) = 9.20, p = .004."
+ARGUMENT = "Because shape was never mentioned, the advantage must come from a simulated referent."
+LIMIT = "Our materials were restricted to concrete nouns, which limits the scope of the account."
+FILLER = "Filler text about language and perception goes here to make the page realistic. " * 5
+
+P1 = f"A Great Paper\nJane Doe\nAbstract\n{ABSTRACT}\nKeywords: simulation, shape\nIntroduction\n{FILLER}{GAP}"
+P2 = f"Method\n{DESIGN} {FILLER}\nResults\n{RESULT} {S3}\nGeneral Discussion\n{ARGUMENT} {LIMIT}"
+TEXT = P1 + "\n\n" + P2
+PAGE_MAP = [(0, 1), (len(P1) + 2, 2)]
+
+
+class FakeLLM:
+    def __init__(self, output):
+        self.output, self.prompts = output, []
+
+    def call_llm(self, prompt, **kw):
+        self.prompts.append(prompt)
+        return self.output, "fake"
+
+
+def cand(quote, refs="", section="", kind="finding"):
+    out = f"===候選===\n原文：{quote}\n類型：{kind}\n"
+    out += f"對應：{refs}\n" if refs else ""
+    out += f"段落：{section}\n" if section else ""
+    return out + "理由：r\n"
+
+
+LABELS = "===摘要標定===\nA1：背景\nA2：目的、方法\nA3：結果\nA4：結論\n"
+
+
+def run(tmp_path, monkeypatch, output, text=TEXT, page_map=PAGE_MAP, **req):
+    monkeypatch.setattr(zmod, "extract_pdf", lambda p: zmod.ExtractedPDF(text, page_map, [], []))
+    pdf = tmp_path / "p.pdf"
+    pdf.write_bytes(b"%PDF")
+    llm = FakeLLM(output)
+    res = zmod.generate_highlight_guide(
+        HighlightGuideRequest(pdf=pdf, output_path=tmp_path / "hl.md", **req), llm=llm)
+    return res, llm.prompts[0], (tmp_path / "hl.md").read_text(encoding="utf-8")
+
+
+class TestFindAbstract:
+    def test_by_zotero_field_despite_markup_and_line_breaks(self):
+        text = TEXT.replace("the shape of objects", "the shape of ob-\njects").replace("\nAbstract\n", "\n")
+        info = ag.find_abstract(text, PAGE_MAP, f"<jats:p>Abstract: {ABSTRACT}</jats:p>")
+        assert info.located
+        masked = ag.mask_spans(text, info.spans)
+        assert len(masked) == len(text)
+        assert "Readers are thought" not in masked and S4 not in masked
+        assert "Jane Doe" in masked and "Keywords" in masked and S3 in masked   # 內文那一句還在
+        assert [s.text for s in info.sentences] == [S1, S2, S3, S4]   # et al. 不斷句
+
+    def test_small_print_abstract_in_aside(self):
+        """摘要字級較小時，抽取會把它移到全文末的旁文。"""
+        main1, main2 = f"A Great Paper\nIntroduction\n{FILLER}{GAP}", P2
+        text = "\n\n".join([main1, main2, ABSTRACT])
+        page_map = [(0, 1), (len(main1) + 2, 2), (len(main1) + len(main2) + 4, 1)]
+        info = ag.find_abstract(text, page_map, ABSTRACT)
+        assert [text[s:e] for s, e in info.spans] == [ABSTRACT]
+
+    def test_one_garbled_sentence_still_covered(self):
+        text = TEXT.replace(S2, "We tested thlS prop0sal wlth a s-p task.", 1)
+        info = ag.find_abstract(text, PAGE_MAP, ABSTRACT)
+        assert "prop0sal" not in ag.mask_spans(text, info.spans)
+
+    def test_by_heading_without_zotero(self):
+        info = ag.find_abstract(TEXT, PAGE_MAP, None)
+        assert info.located and [s.text for s in info.sentences] == [S1, S2, S3, S4]
+
+    def test_unlocated_zotero_abstract_is_still_a_clue_except_for_chapters(self):
+        other = "This text is an abstract in Zotero that differs from everything in the file. " * 3
+        text = TEXT.replace("\nAbstract\n", "\n")
+        info = ag.find_abstract(text, PAGE_MAP, other)
+        assert info.sentences and not info.located
+        assert not ag.find_abstract(text, PAGE_MAP, other, whole_item=False).sentences
+
+    def test_no_abstract(self):
+        assert not ag.find_abstract(P2, [(0, 1)], None).sentences
+
+
+class TestRoles:
+    def test_journal_headings_kept(self):
+        got = ag.abstract_sentences(
+            f"Background: {S1} Methods: {S2} Results: {S3} Conclusions: {S4}")
+        assert [(s.label, s.roles) for s in got] == [
+            ("Background", ["背景"]), ("Methods", ["方法"]), ("Results", ["結果"]), ("Conclusions", ["結論"])]
+        assert got[0].text == S1
+
+    def test_headings_on_own_line_and_combined(self):
+        got = ag.abstract_sentences(f"OBJECTIVES\n{S1}\nMethods and Results\n{S2}")
+        assert [s.roles for s in got] == [["目的"], ["方法", "結果"]]
+
+    def test_single_label_like_word_is_not_structure(self):
+        got = ag.abstract_sentences(f"{S1} Results: {S3}")
+        assert all(not s.label for s in got)
+
+    def test_labels_tolerant(self):
+        labels, rest = ag.split_labels("===摘要標定===\n- **A1**：背景\nA2｜目的／方法\nA3: Results\n" + cand("Q"))
+        assert labels == {"A1": ["背景"], "A2": ["目的", "方法"], "A3": ["結果"]}
+        assert rest.startswith("===候選===")
+
+    def test_label_block_not_parsed_as_quote_when_separator_wrong(self):
+        out = "===摘要標定===\nA1：背景\n===Locate===\n原文：Quote one.\n類型：claim\n理由：r\n"
+        labels, rest = ag.split_labels(out)
+        assert labels == {"A1": ["背景"]}
+        assert [c["quote"] for c in zmod.parse_highlight_candidates(rest)] == ["Quote one."]
+
+    @pytest.mark.parametrize("value,expected", [
+        ("A3、A5", ["A3", "A5"]), ("[A3]", ["A3"]), ("無", []), ("無（摘要沒提到）", []), ("None", []), ("?", None), (None, None)])
+    def test_refs(self, value, expected):
+        assert ag.parse_refs(value) == expected
+
+
+class TestGuide:
+    FULL = (LABELS + cand(GAP, "A1", "引言") + cand(DESIGN, "A2", "方法") + cand(RESULT, "A3", "結果")
+            + cand(ARGUMENT, "A4", "討論") + cand(LIMIT, "無", "討論", "limitation"))
+
+    def test_prompt_separates_abstract_from_body(self, tmp_path, monkeypatch):
+        _, prompt, _ = run(tmp_path, monkeypatch, self.FULL)
+        body, clue = prompt.split(">>>")
+        assert S1 not in body and GAP in body
+        assert f"A1 {S1}" in clue
+        assert "合計最多 15 段" in clue and "另外最多 5 段" in clue
+
+    def test_grouped_by_role(self, tmp_path, monkeypatch):
+        res, _, md = run(tmp_path, monkeypatch, self.FULL)
+        assert [c.role for c in res.candidates] == ["背景", "方法", "結果", "結論", ""]
+        assert not any(c.off_section for c in res.candidates)
+        heads = [line for line in md.splitlines() if line.startswith("## ")]
+        assert heads == ["## 摘要標定", "## 背景", "## 方法", "## 結果", "## 結論", "## 摘要沒提到的內容"]
+        assert f"- A3［結果］{S3}" in md
+        assert f"PDF 第 2 頁 · **[finding]** “{RESULT}”（支撐 A3 · 結果）" in md
+
+    def test_abstract_only_sentence_dropped_and_shared_sentence_goes_to_body(self, tmp_path, monkeypatch):
+        res, _, md = run(tmp_path, monkeypatch, LABELS + cand(S1, "A1") + cand(S3, "A3"))
+        assert res.from_abstract == 1 and res.erased == 0
+        assert [(c.quote, c.page) for c in res.candidates] == [(S3, 2)]
+        assert [s.id for s in res.abstract if not s.supported] == ["A1", "A2", "A4"]
+        assert "## 沒有對應內文的摘要句" in md
+
+    def test_only_abstract_sentences_raises(self, tmp_path, monkeypatch):
+        with pytest.raises(LLMGenerationError, match="摘要"):
+            run(tmp_path, monkeypatch, LABELS + cand(S1, "A1"))
+
+    def test_off_section_kept_and_marked_by_real_heading(self, tmp_path, monkeypatch):
+        """段落以 PDF 的章節標題為準，不採模型寫錯的段落。"""
+        res, _, md = run(tmp_path, monkeypatch, LABELS + cand(ARGUMENT, "A3", "結果"))
+        c = res.candidates[0]
+        assert c.section == "討論" and c.off_section and "討論（非優先段落）" in md
+
+    def test_extra_share_caps_unrelated(self, tmp_path, monkeypatch):
+        res, prompt, _ = run(tmp_path, monkeypatch, self.FULL, extra_share=0)
+        assert LIMIT not in [c.quote for c in res.candidates]
+        assert any("--extra-share" in w for w in res.warnings)
+        assert "不要選與摘要無關的內容" in prompt
+
+    def test_missing_links_kept_with_warning(self, tmp_path, monkeypatch):
+        res, _, md = run(tmp_path, monkeypatch, cand(RESULT) + cand(DESIGN, "A99"), extra_share=0)
+        assert len(res.candidates) == 2 and "## 未標明對應" in md
+        assert any("2 段候選沒有標明" in w for w in res.warnings)
+        assert any("4 句沒有標定角色" in w for w in res.warnings)
+
+    def test_structured_abstract_needs_no_labelling(self, tmp_path, monkeypatch):
+        text = TEXT.replace(ABSTRACT, f"Background: {S1} Methods: {S2} Results: {S3} Conclusions: {S4}")
+        shift = len(text) - len(TEXT)
+        res, prompt, md = run(tmp_path, monkeypatch, cand(RESULT, "A3"), text=text,
+                              page_map=[(0, 1), (PAGE_MAP[1][0] + shift, 2)])
+        assert "===摘要標定===" not in prompt and f"A3［結果］ {S3}" in prompt
+        assert res.candidates[0].role == "結果" and res.candidates[0].page == 2
+        assert "A3［結果；原標題 Results］" in md
+
+    def test_theory_paper_roles_have_no_section_check(self, tmp_path, monkeypatch):
+        res, _, _ = run(tmp_path, monkeypatch,
+                        "===摘要標定===\nA1：問題\nA2：論據\nA3：論據\nA4：主張\n" + cand(ARGUMENT, "A4", "其他"))
+        assert res.candidates[0].role == "主張" and not res.candidates[0].off_section
+
+    def test_chinese_abstract_sentence_not_kept_as_unverified(self, tmp_path, monkeypatch):
+        """中文摘要句在內文找不到時，不可當成「抽取失敗、待人工確認」而保留。"""
+        a = "本研究探討讀者理解句子時是否模擬物體的形狀，並以句圖驗證作業檢驗。" * 5
+        b = "配對情境的反應時間比不配對情境快四十一毫秒，差異達顯著水準。"
+        text = f"題目\n摘要\n{a}\n關鍵詞：模擬\n前言\n" + "填充文字說明語言與知覺的關係。" * 20 + f"\n結果\n{b}"
+        res, _, _ = run(tmp_path, monkeypatch, cand(a[:35], "A1") + cand(b, "A1"), text=text, page_map=[(0, 1)])
+        assert res.from_abstract == 1 and [c.quote for c in res.candidates] == [b]
+
+    def test_without_abstract_keeps_old_format(self, tmp_path, monkeypatch):
+        text = P2 + FILLER
+        res, prompt, md = run(tmp_path, monkeypatch, cand(RESULT), text=text, page_map=[(0, 1)])
+        assert res.abstract == [] and "## PDF 第 1 頁" in md and "沒有可用的摘要" in md
+        assert "不要集中在摘要" in prompt and "對應：" not in prompt
+        assert "找不到摘要，候選直接由全文挑選" in res.warnings
+
+    def test_html_escapes_and_links(self, tmp_path, monkeypatch):
+        res, _, _ = run(tmp_path, monkeypatch, self.FULL)
+        res.abstract[0].text = "a < b"
+        out = zmod.highlight_guide_html("T", res.candidates, "PDF00001", res.abstract)
+        assert "a &lt; b" in out and "<h2>結果</h2>" in out and "PDF00001?page=2" in out
+
+
+def test_section_index_unknown_after_other_heading():
+    text = "Method\nx\nExperiment 2\ny\nResults and Discussion\nz\nReferences\nw"
+    index = ag.section_index(text)
+    assert [ag.section_at(text.index(f"\n{c}") + 1, index) for c in "xyzw"] == [("方法",), (), ("結果", "討論"), ()]
+
+
+def test_abstract_interleaved_with_sidebar_lines():
+    """實測（Frontiers、PLoS Biology 首頁）：側欄的編輯與收稿資訊逐行插在摘要中間。"""
+    words = ABSTRACT.split()
+    lines = [" ".join(words[i:i + 9]) for i in range(0, len(words), 9)]
+    side = ["Edited by:", "Masanobu Miura,", "Reviewed by:", "Received: 10 May", "Accepted: 2 June"]
+    mixed = "\n".join(f"{ln}\n{side[i]}" if i < len(side) else ln for i, ln in enumerate(lines))
+    text = TEXT.replace(ABSTRACT, mixed)
+    info = ag.find_abstract(text, [(0, 1), (text.index("Method\n"), 2)], ABSTRACT)
+    masked = ag.mask_spans(text, info.spans)
+    assert info.located and "sentence-picture" not in masked and "Readers are" not in masked
+    assert GAP in masked and S3 in masked   # 內文不受影響
+
+
+def test_phrase_shared_with_introduction_not_masked():
+    intro = "Many authors ask whether people simulate the shape of objects when they read."
+    text = TEXT.replace("Introduction\n", f"Introduction\n{FILLER}{intro} ")
+    info = ag.find_abstract(text, [(0, 1), (text.index("Method\n"), 2)], ABSTRACT)
+    assert intro in ag.mask_spans(text, info.spans)

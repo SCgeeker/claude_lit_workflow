@@ -9,6 +9,10 @@
 
 ## [Unreleased]
 
+### 變更：畫線候選以摘要為線索（openspec change `abstract-guided-highlights`）
+- `zotero-lit highlights` 不再選摘要的句子：摘要各句標定角色後，從對應的內文段落挑選支撐它的句子，並列出沒有對應內文的摘要句
+- 新增 `--extra-share`（MCP `extra_share`）：保留給摘要沒提到的內容的名額，預設 0.25
+
 > 0.7.0–0.12.0 期間專案定位轉向：核心收斂為 **slides / zettel / setup / guide / mcp-server**，
 > 知識管理（analyze / kb / embeddings / 概念網絡）交由筆記 App 接管、已歸檔停用。
 > 這段期間的詳細變更以 git 歷史與 `openspec/`（specs 為行為真相來源）為準，未逐條回填本檔。
