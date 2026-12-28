@@ -1101,6 +1101,43 @@ def snap_span(text: str, start: int, end: int) -> Tuple[int, int]:
     return start, end
 
 
+_SENTENCE_REACH = 250   # 補齊句尾時最多往後延伸的字數
+_ENDS_SENTENCE = re.compile(r"[.!?。！？…][\"”’')\]）」]*$")
+
+
+def snap_end(text: str, start: int, end: int) -> int:
+    """引文停在句子中間時對齊句尾：去掉結尾剛開頭的殘句，否則延伸到該句結束。
+
+    延伸範圍內找不到句尾，或會越過已移除的摘要（連續空白）時維持原樣。
+    """
+    span = text[start:end].rstrip()
+    if _ENDS_SENTENCE.search(span) and not (span.endswith(".") and is_abbreviation(span, len(span) - 1)):
+        return start + len(span)
+
+    def stops(chunk: str):
+        return [m for m in SENTENCE_BREAK.finditer(chunk)
+                if not (chunk[m.start()] == "." and is_abbreviation(chunk, m.start()))]
+
+    inside = stops(span)
+    if inside and len(span) - inside[-1].end() <= 0.2 * len(span):
+        return start + inside[-1].start() + 1
+    ahead = text[start:end + _SENTENCE_REACH]
+    for m in stops(ahead):
+        if m.start() >= len(span):
+            return end if re.search(r" {5}", ahead[len(span):m.start()]) else start + m.start() + 1
+    return end
+
+
+_HAN = re.compile(r"[\u4e00-\u9fff]")
+
+
+def strip_model_note(quote: str) -> Optional[str]:
+    """西文引文後面混進模型的中文說明（如「… -> 讀者畫線時…」）→ 只留引文；不屬此情形回傳 None。"""
+    m = _HAN.search(quote)
+    head = re.sub(r"[\s\-=–—>→:：（(「]+$", "", quote[:m.start()]) if m else ""
+    return head if len(head) >= 40 else None
+
+
 def ground_candidates(
     raw: List[Dict[str, str]], full_text: str, page_starts, abstract: Optional[AbstractInfo] = None
 ) -> Tuple[List[HighlightCandidate], int, int, int]:
@@ -1118,6 +1155,9 @@ def ground_candidates(
     erased = flagged = 0
     for c in raw:
         g = ground_card(c["quote"], full_text)
+        if g.disposition == "quarantine" and strip_model_note(c["quote"]):
+            c = {**c, "quote": strip_model_note(c["quote"])}
+            g = ground_card(c["quote"], full_text)
         if (g.disposition != "keep" or not abstract.located) and abstract.contains(c["quote"]):
             from_abstract += 1
             continue
@@ -1130,9 +1170,11 @@ def ground_candidates(
             quote, offset, page = c["quote"], 10**9, None
         else:
             span = g.matched_span or c["quote"]
-            if g.char_offset and g.verdict not in ("EXACT", "EXACT_NOSPACE"):
-                s0, s1 = snap_span(full_text, *g.char_offset)
-                span = full_text[s0:s1]
+            if g.char_offset:
+                s0, s1 = g.char_offset
+                if g.verdict not in ("EXACT", "EXACT_NOSPACE"):
+                    s0, s1 = snap_span(full_text, s0, s1)
+                span = full_text[s0:snap_end(full_text, s0, s1)]
             quote = re.sub(r"\s+", " ", span).strip()
             offset = g.char_offset[0] if g.char_offset else 10**9
             page = page_of(offset, page_starts) if g.char_offset else None

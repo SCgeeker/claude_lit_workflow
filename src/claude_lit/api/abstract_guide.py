@@ -67,16 +67,15 @@ _ROLE_ALIASES = {
     "implication": "結論", "significance": "結論", "interpretation": "結論",
     "問題": "問題", "problem": "問題", "主張": "主張", "claim": "主張", "論據": "論據", "argument": "論據",
 }
-_JOURNAL_LABEL = re.compile(
-    r"(?:^|(?<=[.!?。！？])\s+|\n\s*)"
-    r"((?:Background|Introduction|Context|Rationale|Objectives?|Aims?|Purpose|Goals?|Hypothes[ie]s"
+_LABEL_WORDS = (
+    r"(?:Background|Introduction|Context|Rationale|Objectives?|Aims?|Purpose|Goals?|Hypothes[ie]s"
     r"|Materials\s+and\s+Methods|Methods?|Methodology|Design|Participants|Procedures?|Measures"
     r"|(?:Main\s+)?Results?|Findings|Conclusions?|Discussion|Implications|Significance|Interpretation"
     r"|背景|目的|目標|方法|結果|發現|結論|討論|意義)"
-    r"(?:\s*(?:/|&|and|與|及)\s*[A-Za-z\u4e00-\u9fff]+)?)"
-    r"(?:\s*[:：]\s*|[ \t]*\n)",
-    re.IGNORECASE,
+    r"(?:\s*(?:/|&|and|與|及)\s*[A-Za-z\u4e00-\u9fff]+)?"
 )
+_JOURNAL_LABEL = re.compile(
+    r"(?:^|(?<=[.!?。！？])\s+|\n\s*)(" + _LABEL_WORDS + r")(?:\s*[:：]\s*|[ \t]*\n)", re.IGNORECASE)
 
 
 def normalize_roles(text: str) -> List[str]:
@@ -231,10 +230,58 @@ def _find_by_heading(text: str, regions: List[Span]) -> Optional[Span]:
     return None
 
 
+# 結構式摘要的標題（需有冒號，內文的「Method」等獨立標題行不算）
+_COLON_LABEL = re.compile(
+    r"(?:^|(?<=[.!?。！？])\s+)[ \t]*(" + _LABEL_WORDS + r")[ \t]*[:：]", re.IGNORECASE | re.MULTILINE)
+_LABEL_REACH = 2500       # 相鄰標題之間的字數上限
+_LAST_PART_MAX = 1500     # 最後一個標題之後，摘要最多再延伸多長
+
+
+def _find_by_labels(text: str, region: Span) -> Optional[Span]:
+    """以連續的結構式標題（Purpose: … Method: … Results: …）找摘要。
+
+    部分版面（如 Taylor & Francis）的 ABSTRACT 標題在側欄，抽取後與主欄的摘要正文分開。
+    須由背景或目的開頭，且有三個以上不同角色。
+    """
+    marks = [(m, normalize_roles(m.group(1))) for m in _COLON_LABEL.finditer(text, *region)]
+    for i, (first, roles) in enumerate(marks):
+        if not {"背景", "目的"} & set(roles):
+            continue
+        chain, seen = [first], set(roles)
+        for m, more in marks[i + 1:]:
+            if m.start() - chain[-1].end() > _LABEL_REACH:
+                break
+            chain.append(m)
+            seen.update(more)
+        if len(seen) >= 3:
+            return first.start(1), _last_part_end(text, first.start(1), chain[-1].end(), region[1])
+    return None
+
+
+def _last_part_end(text: str, start: int, last: int, limit: int) -> int:
+    """最後一個標題之後，摘要在哪裡結束：關鍵詞或引言標題，否則第一個以句點結尾的短行。"""
+    limit = min(limit, last + _LAST_PART_MAX)
+    end = _ABSTRACT_END.search(text, last, limit)
+    if end:
+        limit = end.start()
+    width = max((len(ln) for ln in text[start:last].split("\n")), default=0)
+    pos, first_stop = last, None
+    while pos < limit:
+        nl = text.find("\n", pos, limit)
+        stop = nl if nl >= 0 else limit
+        line_start = text.rfind("\n", 0, pos) + 1
+        if text[pos:stop].rstrip().endswith((".", "。", "!", "?")):
+            first_stop = first_stop or stop
+            if stop - line_start < 0.85 * width:
+                return stop
+        pos = stop + 1
+    return limit if end else (first_stop or limit)
+
+
 def find_abstract(
     text: str, page_map, zotero_abstract: Optional[str] = None, *, whole_item: bool = True
 ) -> AbstractInfo:
-    """定位摘要：先以 Zotero 摘要欄位比對 PDF 前幾頁，不行再找 Abstract 標題。
+    """定位摘要：先以 Zotero 摘要欄位比對 PDF 前幾頁，不行再找結構式標題或 Abstract 標題。
 
     都找不到但 Zotero 有摘要時，仍以它為線索（spans 為空）；whole_item=False（書目有多個
     PDF，摘要屬於整本書而非該章）時不這麼做。完全沒有摘要時回傳空的 AbstractInfo。
@@ -247,7 +294,7 @@ def find_abstract(
         if spans and ratio >= _MIN_MATCHED:
             in_pdf = "\n".join(text[s:e] for s, e in spans)
             return AbstractInfo(abstract_sentences(known), spans, in_pdf + "\n" + known)
-    span = _find_by_heading(text, regions)
+    span = _find_by_labels(text, regions[0]) or _find_by_heading(text, regions)
     if span:
         body = text[span[0]:span[1]]
         return AbstractInfo(abstract_sentences(body), [span], body)

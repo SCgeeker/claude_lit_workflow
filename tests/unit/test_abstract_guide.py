@@ -237,3 +237,71 @@ def test_phrase_shared_with_introduction_not_masked():
     text = TEXT.replace("Introduction\n", f"Introduction\n{FILLER}{intro} ")
     info = ag.find_abstract(text, [(0, 1), (text.index("Method\n"), 2)], ABSTRACT)
     assert intro in ag.mask_spans(text, info.spans)
+
+
+class TestSidebarHeading:
+    """實測（Tseng-2026，Taylor & Francis）：ABSTRACT 標題在側欄被抽成旁文，摘要正文在主欄。"""
+
+    BODY = (f"Purpose: {S1}\nMethod: {S2}\nResults: {S3} The effect held\nin both groups. "
+            f"Conclusion: {S4}\n")
+    COVER = "Scientific Studies of Reading\nTo cite this article: A. Author (2026)"
+    INTRO = f"Learning to read depends on many skills that develop together over several years of schooling.\n{FILLER}{GAP}"
+    ASIDE = "ABSTRACT\nCONTACT A. Author author@example.edu Department of Psychology, Some University\n" + "x" * 200
+
+    def _text(self, intro_heading=""):
+        mains = [self.COVER, f"A Great Paper\nJane Doe\nSome University\n{self.BODY}{intro_heading}{self.INTRO}", P2]
+        starts, pos = [], 0
+        for i, m in enumerate(mains, 1):
+            starts.append((pos, i))
+            pos += len(m) + 2
+        return "\n\n".join([*mains, self.ASIDE]), [*starts, (pos, 2)]
+
+    @pytest.mark.parametrize("heading", ["", "Introduction\n"])
+    def test_located_by_labels(self, heading):
+        text, page_map = self._text(heading)
+        info = ag.find_abstract(text, page_map, "")
+        assert [text[s:e].strip() for s, e in info.spans] == [self.BODY.strip()]
+        assert [s.roles for s in info.sentences] == [["目的"], ["方法"], ["結果"], ["結果"], ["結論"]]
+        assert GAP in ag.mask_spans(text, info.spans)
+
+    def test_no_abstract_candidates(self, tmp_path, monkeypatch):
+        text, page_map = self._text()
+        res, prompt, _ = run(tmp_path, monkeypatch, cand(S1, "A1") + cand(S4, "A5") + cand(RESULT, "A3"),
+                             text=text, page_map=page_map)
+        assert res.from_abstract == 2 and [c.quote for c in res.candidates] == [RESULT]
+        assert "===摘要標定===" not in prompt   # 期刊標題已標好角色
+
+    def test_body_headings_are_not_a_structured_abstract(self):
+        assert not ag.find_abstract(P2, [(0, 1)], "").sentences
+
+
+class TestQuoteEnds:
+    BODY = ("Mass nouns were rated lower than similar count\nnouns in every list (see Wellwood 2015). "
+            "One reason is frequency. Another is shape.")
+
+    def _ground(self, quote, text=None):
+        cands, erased, flagged, _ = zmod.ground_candidates([{"quote": quote}], text or self.BODY, [(0, 1)])
+        return [c.quote for c in cands], erased, flagged
+
+    def test_cut_sentence_completed(self):
+        assert self._ground("Mass nouns were rated lower than similar count")[0] == [
+            "Mass nouns were rated lower than similar count nouns in every list (see Wellwood 2015)."]
+
+    def test_dangling_next_sentence_removed(self):
+        got = self._ground("Mass nouns were rated lower than similar count nouns in every list (see Wellwood 2015). One")[0]
+        assert got == ["Mass nouns were rated lower than similar count nouns in every list (see Wellwood 2015)."]
+
+    def test_no_sentence_end_nearby_left_alone(self):
+        text = "Mass nouns were rated lower than similar count " + "nouns and " * 60
+        assert self._ground("Mass nouns were rated lower than similar count", text)[0] == [
+            "Mass nouns were rated lower than similar count"]
+
+    def test_model_note_removed(self):
+        q = "Mass nouns were rated lower than similar count nouns in every list (see Wellwood 2015). -> 讀者在 Zotero 畫線時可留意"
+        got, erased, flagged = self._ground(q)
+        assert got == ["Mass nouns were rated lower than similar count nouns in every list (see Wellwood 2015)."]
+        assert flagged == 0
+
+    def test_fabricated_with_model_note_dropped(self):
+        got, erased, flagged = self._ground("Theories of meaning are entirely amodal and symbolic everywhere. -> 這句說明主張")
+        assert (got, erased, flagged) == ([], 1, 0)
