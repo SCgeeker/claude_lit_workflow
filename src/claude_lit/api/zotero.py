@@ -40,6 +40,7 @@ from .abstract_guide import (
     ROLES,
     SENTENCE_BREAK,
     AbstractInfo,
+    after_heading,
     cut_spans,
     find_abstract,
     is_abbreviation,
@@ -1105,6 +1106,34 @@ _SENTENCE_REACH = 250   # 補齊句尾時最多往後延伸的字數
 _ENDS_SENTENCE = re.compile(r"[.!?。！？…][\"”’')\]）」]*$")
 
 
+_START_REACH = 150      # 補回句首時最多往前延伸的字數
+
+
+def snap_start(text: str, start: int) -> int:
+    """引文從句子中間開始（小寫開頭）時往前補到句首；附近找不到句首時維持原樣。"""
+    if not text[start:start + 1].islower():
+        return start
+    lo = max(0, start - _START_REACH)
+    before = text[lo:start + 1]
+    begin = 0 if lo == 0 else None
+    # 句末規則要求後面接大寫；引文本身是小寫開頭，句首必在更前面
+    for m in SENTENCE_BREAK.finditer(before):
+        if before[m.start()] != "." or not is_abbreviation(before, m.start()):
+            begin = m.end()
+    heading = after_heading(text, lo, start)
+    if heading > lo and (begin is None or heading - lo > begin):
+        begin = heading - lo
+    if begin is None:
+        return start
+    lead = before[begin:-1]
+    begin += len(lead) - len(lead.lstrip())
+    lead = lead.strip()
+    # 句首應為大寫；越過已移除的摘要（連續空白）時不補
+    if not lead or not lead[0].isupper() or re.search(r" {5}", lead):
+        return start
+    return lo + begin
+
+
 def snap_end(text: str, start: int, end: int) -> int:
     """引文停在句子中間時對齊句尾：去掉結尾剛開頭的殘句，否則延伸到該句結束。
 
@@ -1174,6 +1203,7 @@ def ground_candidates(
                 s0, s1 = g.char_offset
                 if g.verdict not in ("EXACT", "EXACT_NOSPACE"):
                     s0, s1 = snap_span(full_text, s0, s1)
+                s0 = snap_start(full_text, s0)
                 span = full_text[s0:snap_end(full_text, s0, s1)]
             quote = re.sub(r"\s+", " ", span).strip()
             offset = g.char_offset[0] if g.char_offset else 10**9

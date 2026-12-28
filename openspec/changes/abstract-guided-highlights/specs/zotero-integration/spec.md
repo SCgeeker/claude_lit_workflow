@@ -32,12 +32,16 @@
 - **WHEN** 沒有 Zotero 摘要，ABSTRACT 標題被抽成旁文，主欄依序有 `Purpose:`、`Method:`、`Results:`、`Conclusion:`
 - **THEN** 主欄的摘要被定位並移除，各句沿用期刊標題的角色
 
-### Requirement: 候選引文止於句尾
-引文停在句子中間時，系統 MUST 去掉結尾剛開頭的殘句，或延伸到該句結束；附近找不到句尾時 MUST 維持原樣。西文引文後混有模型的中文說明時，MUST 只以說明之前的文字比對，定位不到即丟棄。
+### Requirement: 候選引文為完整句子
+引文以小寫字母開頭、從句子中間開始時，系統 MUST 往前補到句首（不含章節標題）；附近找不到句首時 MUST 維持原樣。引文停在句子中間時，系統 MUST 去掉結尾剛開頭的殘句，或延伸到該句結束；附近找不到句尾時 MUST 維持原樣。西文引文後混有模型的中文說明時，MUST 只以說明之前的文字比對，定位不到即丟棄。
 
 #### Scenario: 引文在句中截斷
 - **WHEN** 候選停在「…than similar count」，原文該句尚未結束
 - **THEN** 引文延伸到該句句點
+
+#### Scenario: 漏抄句首
+- **WHEN** 候選為「limitation of the RQ1…」，原文該句以「One limitation」開頭
+- **THEN** 引文從「One limitation」開始
 
 #### Scenario: 混入模型說明
 - **WHEN** 候選為「英文原句 -> 中文說明」

@@ -137,7 +137,7 @@ class TestGuide:
         body, clue = prompt.split(">>>")
         assert S1 not in body and GAP in body
         assert f"A1 {S1}" in clue
-        assert "合計最多 15 段" in clue and "另外最多 5 段" in clue
+        assert "合計最多 15 段" in clue and "另外選 5 段" in clue
 
     def test_grouped_by_role(self, tmp_path, monkeypatch):
         res, _, md = run(tmp_path, monkeypatch, self.FULL)
@@ -305,3 +305,28 @@ class TestQuoteEnds:
     def test_fabricated_with_model_note_dropped(self):
         got, erased, flagged = self._ground("Theories of meaning are entirely amodal and symbolic everywhere. -> 這句說明主張")
         assert (got, erased, flagged) == ([], 1, 0)
+
+    LIMITS = ("The effect was robust.\nGeneral Discussion\nOne limitation of the RQ1 and RQ2 analyses is "
+              "the small number of items. Another concerns age.")
+
+    @pytest.mark.parametrize("quote", [
+        "limitation of the RQ1 and RQ2 analyses is the small number of items.",
+        "One limitation of the RQ1 and RQ2 analyses is the small number of items.",
+    ])
+    def test_missing_first_word_restored_without_heading(self, quote):
+        assert self._ground(quote, self.LIMITS)[0] == [
+            "One limitation of the RQ1 and RQ2 analyses is the small number of items."]
+
+    def test_start_restored_after_previous_sentence(self):
+        assert self._ground("concerns age and also schooling.", "It held. Another concerns age and also schooling.")[0] == [
+            "Another concerns age and also schooling."]
+
+    def test_start_left_alone_when_sentence_start_is_far(self):
+        text = "Start " + "of a very long clause " * 20 + "that finally ends with this particular claim."
+        assert self._ground("that finally ends with this particular claim.", text)[0] == [
+            "that finally ends with this particular claim."]
+
+
+def test_stray_punctuation_after_journal_heading_removed():
+    got = ag.abstract_sentences(f"Purpose: {S1} Results: {S3} Conclusion: .{S4}")
+    assert got[-1].text == S4

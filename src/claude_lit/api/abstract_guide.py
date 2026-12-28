@@ -105,7 +105,8 @@ def abstract_sentences(text: str) -> List[AbstractSentence]:
     for i, m in enumerate(labels):
         end = labels[i + 1].start() if i + 1 < len(labels) else len(text)
         label = " ".join(m.group(1).split())
-        parts += [(label, s) for s in split_sentences(text[m.end():end])]
+        body = text[m.end():end].lstrip(" \t\r\n.,;:。，；：")   # 標題後多餘的標點
+        parts += [(label, s) for s in split_sentences(body)]
     return [
         AbstractSentence(id=f"A{i}", text=s, label=label, roles=normalize_roles(label))
         for i, (label, s) in enumerate(parts, 1)
@@ -360,6 +361,14 @@ def parse_section(text: str) -> Tuple[str, ...]:
         if pat.search(text or ""):
             return names
     return ("其他",) if "其他" in (text or "") else ()
+
+
+def after_heading(text: str, start: int, end: int) -> int:
+    """[start, end) 中最後一個章節標題之後的位置；沒有標題時回傳 start。"""
+    for pat in (_SECTION_HEADING, _OTHER_HEADING):
+        for m in pat.finditer(text, start, end):
+            start = max(start, m.end())
+    return start
 
 
 def section_at(offset: int, index: List[Tuple[int, Tuple[str, ...]]]) -> Tuple[str, ...]:
