@@ -815,10 +815,28 @@ _RULE_MIN_WIDTH = 30          # 腳註分隔線的寬度下限（pt）
 _RULE_MAX_SHARE = 0.5         # 與上限（相對所在區域寬度）；更寬的多為表格線
 _FOOTNOTE_TOP_SHARE = 0.35    # 分隔線須在頁面這個高度以下
 _FOOTNOTE_MARK = re.compile(r"[\d*∗†‡§¶]")
-_FOOTNOTE_INDENT = 15         # 標號與分隔線左端的水平距離上限（pt）
+_FOOTNOTE_INDENT = 20         # 標號與分隔線左端的水平距離上限（pt）
 
 
 _GUTTER_WIDTH = 8             # 欄間空白的寬度下限（pt）
+
+
+_LOOK_ABOVE = 60              # 往分隔線上方檢查欄邊界的高度（pt）
+
+
+def _char_rows(chars: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+    """依高度把字分成行（容許 3pt 的基線差）。"""
+    rows: List[List[Dict[str, Any]]] = []
+    for c in sorted(chars, key=lambda c: float(c["top"])):
+        if rows and float(c["top"]) - float(rows[-1][0]["top"]) <= 3:
+            rows[-1].append(c)
+        else:
+            rows.append([c])
+    return rows
+
+
+def _crosses(c: Dict[str, Any], x0: float, x1: float) -> bool:
+    return float(c["x0"]) < x1 and float(c["x1"]) > x0
 
 
 def _column_limits(chars: List[Dict[str, Any]], x_from: float) -> Optional[Tuple[float, float]]:
@@ -827,19 +845,14 @@ def _column_limits(chars: List[Dict[str, Any]], x_from: float) -> Optional[Tuple
     雙欄首頁有時被判成單欄、整頁一區，不能把另一欄的正文當成腳註。頁底的頁碼與跨欄文字
     會跨過欄間，所以只看第一個跨過欄間的行以上；右側至少兩行左端對齊才算另一欄。
     """
-    rows: List[List[Dict[str, Any]]] = []
-    for c in sorted(chars, key=lambda c: float(c["top"])):
-        if rows and float(c["top"]) - float(rows[-1][0]["top"]) <= 3:
-            rows[-1].append(c)
-        else:
-            rows.append([c])
+    rows = _char_rows(chars)
     best: Optional[Tuple[float, float]] = None
     x, right = x_from, max(float(c["x1"]) for c in chars)
     while x + _GUTTER_WIDTH < right:
         end = x + _GUTTER_WIDTH
         stop, starts, left = float("inf"), [], 0
         for row in rows:
-            if any(float(c["x0"]) < end and float(c["x1"]) > x for c in row):
+            if any(_crosses(c, x, end) for c in row):
                 stop = float(row[0]["top"])
                 break
             beyond = [float(c["x0"]) for c in row if float(c["x0"]) >= end]
@@ -870,13 +883,23 @@ def footnote_char_keys(page, layout: Optional[PageLayout] = None) -> set:
         below = [c for c in page.chars if (c.get("text") or "").strip() and float(c["top"]) >= top - 1
                  and box[0] <= (float(c["x0"]) + float(c["x1"])) / 2 <= box[2]
                  and (float(c["top"]) + float(c["bottom"])) / 2 <= box[3]]
-        # 只收分隔線所在的欄：腳註與分隔線左端對齊，左邊的文字屬於另一欄
-        below = [c for c in below if float(c["x0"]) >= x0 - 5]
+        # 腳註分隔線從欄的左緣開始，左側應是頁邊或欄間空白。表格線、圖的格線與分數線在行中間，
+        # 上方或緊接的下一行會有文字跨過這道空白。
+        edge = (x0 - _GUTTER_WIDTH, x0 - 1)
+        if any(_crosses(c, *edge) for c in page.chars
+               if (c.get("text") or "").strip() and top - _LOOK_ABOVE <= float(c["top"]) < top - 1):
+            continue
+        # 下方遇到跨過空白的行（置中頁碼、跨欄文字）就停；左邊的文字屬於另一欄
+        stop = next((float(row[0]["top"]) for row in _char_rows(below) if any(_crosses(c, *edge) for c in row)),
+                    float("inf"))
+        below = [c for c in below if float(c["x0"]) >= x0 - 1 and float(c["top"]) < stop]
         if not below:
             continue
         limits = _column_limits(below, x1)
         if limits:
             below = [c for c in below if float(c["x0"]) < limits[0] and float(c["top"]) < limits[1] - 1]
+        if not below:
+            continue
         first_top = min(float(c["top"]) for c in below)
         size = Counter(_size_bucket(c) for c in below).most_common(1)[0][0]
         band = [c for c in below if float(c["top"]) < first_top + size]

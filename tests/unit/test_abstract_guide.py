@@ -465,6 +465,26 @@ def test_single_column_footnote_with_wide_text_fully_taken():
     assert len(zmod.footnote_char_keys(page)) == len({zmod._char_key(c) for c in page.chars if c["text"] != " "})
 
 
+_BODY = "The model with 2 predictors was compared with a simpler one across all 40 lists."
+
+
+@pytest.mark.parametrize("case", ["table", "figure", "fraction"])
+def test_rules_inside_text_are_not_footnote_rules(case):
+    """實測（Chambers-2016、Zheng-2023a、Lakens-2017）：線下正文的右半段被移到旁文。"""
+    x = 72 + 5 * _BODY.index("2")   # 線的左端剛好在行中的數字
+    texts = [(72, 612 + i * 12, _BODY, 10) for i in range(6)]
+    if case == "table":      # 線上方是表格列
+        texts += [(72, 560 + i * 12, "Condition A and B   12.5   13.1   14.2   15.3", 10) for i in range(3)]
+    elif case == "fraction":   # 分母在線下，前後是同一行正文
+        texts += [(72, 590, "The ratio is computed as follows in", 10), (x, 602, "2n", 6)]
+    # figure：線上方沒有文字
+    page = _Page(texts, (x, x + 60, 600))
+    for i in range(6):     # 行中的數字縮小，模擬上標
+        next(c for c in page.chars if c["x0"] == x and c["top"] == 612 + i * 12)["size"] = 6
+    keys = zmod.footnote_char_keys(page)
+    assert not [c for c in page.chars if zmod._char_key(c) in keys and c["top"] >= 612]
+
+
 def test_quote_not_ended_inside_eg():
     text = "Speakers prefer mass nouns for substances (e.g., water and sand) in most contexts. Another point."
     q = "Speakers prefer mass nouns for substances (e."
