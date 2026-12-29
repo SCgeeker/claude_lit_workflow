@@ -223,8 +223,14 @@ def _print_cards(result) -> None:
           + (f"、已交付未重建 {result.delivered}" if result.delivered else ""))
     if result.new_cards:
         print("   新卡：" + "、".join(result.new_cards))
-    if result.staging and result.new_cards:
-        print("💡 只把新卡複製到 vault；主筆記若已編修，只更新卡片清單區（勿整檔覆蓋）")
+    if result.updated_cards:
+        print("   隨 Zotero 更新：" + "、".join(result.updated_cards))
+    if result.recopy:
+        print("   需重新複製（已複製走、Zotero 改過，已重新輸出）：" + "、".join(result.recopy))
+    if result.conflicts:
+        print("   衝突（Zotero 改過、卡片也被人改過，未覆寫）：" + "、".join(result.conflicts))
+    if result.staging and (result.new_cards or result.updated_cards or result.recopy):
+        print("💡 只把新卡、更新的卡與需重新複製的卡複製到 vault；主筆記若已編修，只更新卡片清單區（勿整檔覆蓋）")
     print(f"📁 {result.output_dir}")
     print(f"📑 索引：{result.index_file}")
     for w in result.warnings:

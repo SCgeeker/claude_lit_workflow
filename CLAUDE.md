@@ -15,7 +15,7 @@
 - **筆記轉簡報檔** (`uv run slides --from-note [--zotero-note]`): 保留，但每次警告內容可能超出筆記（`deprecation.NOTES_SLIDES`）
 - **全人工卡片**（vault profile，`human-written-cards`）: `title` = Zotero 註解第一行（無註解取畫線開頭＋`card/untitled`）、`description` = 畫線原文、`type` 由顏色決定；內文為引文 → 出處行 → `## 說明`（註解其餘部分，可空），沒有模型文字。顏色規則在 `config/vault_profiles.yaml`（黃紅洋紅紫成卡、藍有註解才成卡、綠橘灰留在 Zotero；`--colors` 優先）
 - **分章節的書**（`chapter-pdf-attachments`）: ITEM 可為 PDF 附件 key，只處理該 PDF；書目有多個 PDF 時摘要與畫線候選報錯並列出附件（不猜）；生成筆記以附件區分、標題標示 PDF；卡片選附件只轉該章，編號整本共用
-- **卡片編號紀錄** (`api/card_numbers.py`): `~/.claude_lit/card_numbers/{item_key}.json`（`CLAUDE_LIT_STATE_DIR`）；只增不減、已交付不重建；`staging` profile 為右鍵預設（輸出到 `output/zotero_cards/`）；`zotero-lit import-numbers DIR` 唯讀匯入
+- **卡片編號紀錄** (`api/card_numbers.py`): `~/.claude_lit/card_numbers/{item_key}.json`（`CLAUDE_LIT_STATE_DIR`）；只增不減、已交付不重建；記附件 key；Zotero 改過時自動更新未經人改的卡片（被改過列衝突、已移出則重新輸出列需重新複製，`sync-cards-pdf-sections`）；多 PDF 時主筆記清單以 `claude-lit:pdf` 標記分段；`staging` profile 為右鍵預設（輸出到 `output/zotero_cards/`）；`zotero-lit import-numbers DIR` 唯讀匯入
 - **簡報格式**：`slides` 預設 `comprehensive`；不加 Q&A／致謝／提問結尾頁（`api.slides.drop_closing_slides`）
 - **設定助手** (`uv run setup`): 偵測 LLM 連線、給出設定建議
 - **使用嚮導** (`uv run guide`): 導出工具使用說明，或用指定 LLM 依需求回覆建議指令

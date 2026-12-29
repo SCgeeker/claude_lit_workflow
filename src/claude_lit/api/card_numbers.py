@@ -5,11 +5,13 @@
 編號若只靠掃描輸出資料夾，重跑就會從 001 重新編號、與 vault 裡的卡片衝突。所以：
 
 - 每篇書目一個紀錄檔：`~/.claude_lit/card_numbers/{item_key}.json`（CLAUDE_LIT_STATE_DIR 可改位置）
-- 紀錄含編號、標題、引文、頁碼，主筆記的卡片清單由紀錄產生（不需卡片檔在場）
+- 紀錄含編號、標題、引文、頁碼、所屬 PDF 附件 key（attachment），主筆記的卡片清單由紀錄產生（不需卡片檔在場）
+- 另記上次寫卡時的 Zotero 狀態（synced）與卡片內容指紋（card_hash），供卡片隨 Zotero 自動更新
 - 編號只增不減：卡片或標注刪除後，編號不重用
 - `import_numbers` 從既有資料夾（如 vault 中的論文資料夾）讀取 `zotero_annotation` 與編號，唯讀
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -70,8 +72,11 @@ def by_number(reg: Dict[str, Any]) -> Dict[int, str]:
 
 
 def assign(reg: Dict[str, Any], ann_key: str, *, label: str, quote: str, page: Optional[str],
-           comment: str = "", pdf: Optional[str] = None) -> int:
-    """新標注給下一個編號（最大編號 + 1，刪除過的編號不重用）。pdf：書目有多個 PDF 時的附件名稱。"""
+           comment: str = "", pdf: Optional[str] = None, attachment: Optional[str] = None) -> int:
+    """新標注給下一個編號（最大編號 + 1，刪除過的編號不重用）。
+
+    pdf：書目有多個 PDF 時的附件名稱；attachment：所屬 PDF 附件的 key。
+    """
     reg["max_number"] = int(reg.get("max_number") or 0) + 1
     reg["cards"][ann_key] = {
         "number": reg["max_number"], "label": label, "quote": quote, "page": page, "comment": comment,
@@ -79,7 +84,25 @@ def assign(reg: Dict[str, Any], ann_key: str, *, label: str, quote: str, page: O
     }
     if pdf:
         reg["cards"][ann_key]["pdf"] = pdf
+    if attachment:
+        reg["cards"][ann_key]["attachment"] = attachment
     return reg["max_number"]
+
+
+_CREATED_LINE = re.compile(r"^created:.*$", re.MULTILINE)
+
+
+def card_hash(text: str) -> str:
+    """卡片內容指紋：判斷卡片寫入後是否被人改過。
+
+    不受換行字元、行尾空白與 frontmatter 的 created 影響（升級基準與重寫時的日期可能不同）。
+    """
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    m = _FM.match(norm + "\n")
+    if m:   # 只去 frontmatter 的 created，內文同字樣的行不動
+        norm = norm[:m.start(1)] + _CREATED_LINE.sub("", m.group(1)) + norm[m.end(1):]
+    norm ="\n".join(line.rstrip() for line in norm.split("\n")).strip()
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 
 
 def _read_fm(path: Path) -> Dict[str, Any]:

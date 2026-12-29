@@ -215,15 +215,23 @@ function cardLines(r) {
   const lines = [];
   if (r.output_dir) lines.push("   位置：" + r.output_dir);
   if ((r.new_cards || []).length) lines.push("   新卡編號：" + numberRanges(r.new_cards));
-  if (r.staging && (r.new_cards || []).length) {
-    lines.push("   💡 只把新卡複製到 vault；主筆記若已編修，只更新卡片清單區，勿整檔覆蓋");
+  if ((r.updated_cards || []).length) lines.push("   隨 Zotero 更新：" + numberRanges(r.updated_cards));
+  if ((r.recopy || []).length) lines.push("   需重新複製：" + numberRanges(r.recopy));
+  if ((r.conflicts || []).length) lines.push("   衝突未覆寫：" + numberRanges(r.conflicts));
+  const toCopy = [r.new_cards, r.updated_cards, r.recopy].some(a => (a || []).length);
+  if (r.staging && toCopy) {
+    lines.push("   💡 只把新卡、更新的卡與需重新複製的卡複製到 vault；主筆記若已編修，只更新卡片清單區，勿整檔覆蓋");
   }
   return lines;
 }
 
 function summary(r) {
   if (CONFIG.action === "cards") {
+    const n = a => (a || []).length;
     return `新增 ${r.created}、保留 ${r.skipped}` + (r.delivered ? `、已交付 ${r.delivered}` : "")
+      + (n(r.updated_cards) ? `、更新 ${n(r.updated_cards)}` : "")
+      + (n(r.recopy) ? `、需重新複製 ${n(r.recopy)}` : "")
+      + (n(r.conflicts) ? `、衝突 ${n(r.conflicts)}` : "")
       + (r.orphans && r.orphans.length ? "、孤兒 " + r.orphans.length : "");
   }
   if (CONFIG.action === "highlights") return `候選 ${r.candidate_count ?? "?"} 段，已存成筆記`;

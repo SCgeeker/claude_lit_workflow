@@ -331,6 +331,9 @@ class ZoteroCardsResult(BaseModel):
     skipped: int = 0       # 已存在而保留的卡片
     delivered: int = 0     # 已編號、但卡片不在輸出資料夾（已複製到 vault 後移走），未重建
     new_cards: List[str] = []   # 本次新編號的卡片名稱（{citekey}-NNN）
+    updated_cards: List[str] = []   # Zotero 改過、卡片未被人改過 → 以原編號重寫
+    recopy: List[str] = []          # Zotero 改過、卡片已移出輸出資料夾 → 重新輸出，需重新複製到 vault
+    conflicts: List[str] = []       # Zotero 改過、但卡片被人改過 → 未覆寫
     staging: bool = False       # 輸出在暫存區（專案 output/），需由人複製到 vault
     numbering_file: Optional[str] = None  # 卡片編號紀錄檔
     cite_key: str

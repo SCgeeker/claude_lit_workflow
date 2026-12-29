@@ -1840,12 +1840,12 @@ def generate_zotero_cards(
     profile = get_profile(request.profile)
     wanted_types = {t.lower() for t in request.annotation_types}
     anns: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
-    all_keys = set()   # 此書目在 Zotero 的全部標注（不受類型、顏色篩選），用於判斷孤兒
+    all_keys: Dict[str, Dict[str, Any]] = {}   # 此書目在 Zotero 的全部標注 → 所屬附件（不受類型、顏色篩選），判斷孤兒與分段
     empty = images = 0
     kept_in_zotero: Dict[str, int] = {}   # 依 profile 顏色規則不成卡的標注，按色名計數
     for att in src.attachments:
         for ann in _zotero_call(client.annotations, att["key"]):
-            all_keys.add(ann["key"])
+            all_keys[ann["key"]] = att
             if src.attachment_selected and att["key"] != src.attachment_key:
                 continue   # 選了某個 PDF（如某一章）：只轉該 PDF 的畫線；其他 PDF 的畫線仍算在孤兒判斷內
             ann_type = (ann.get("annotationType") or "").lower()
@@ -2077,12 +2077,25 @@ def _profile_card_fm(profile, f: Dict[str, Any]) -> Dict[str, Any]:
     return fm
 
 
+def _zotero_state(f: Dict[str, Any], ann: Dict[str, Any]) -> Dict[str, Any]:
+    """卡片取自 Zotero 的狀態（畫線文字、註解、顏色、頁碼）：與紀錄的 synced 比對，判斷 Zotero 是否改過。"""
+    return {"text": f["text"], "comment": f["comment"],
+            "color": (ann.get("annotationColor") or "").lower(), "page": f["page"]}
+
+
 def _write_profile_cards(request, profile, src, cite_key, anns, all_keys, warnings, emit) -> ZoteroCardsResult:
     """vault profile：主筆記 + cards/{citekey}-NNN.md。
 
     編號以卡片編號紀錄（card_numbers，不隨輸出資料夾搬走）為準；輸出資料夾中帶 zotero_annotation
-    的既有卡片會先併入紀錄（相容先前直接寫進 vault 的卡片）。已編號的標注：卡片在輸出資料夾就保留，
-    不在（已複製到 vault 後移走）就不重建；`force` 才以原編號重新輸出。新標注接在最大編號之後。
+    的既有卡片會先併入紀錄（相容先前直接寫進 vault 的卡片）。新標注接在最大編號之後。
+
+    已編號的標注依 Zotero 是否改過（紀錄的 synced）決定（sync-cards-pdf-sections）：
+    - 沒改：卡片在輸出資料夾就保留，不在（已複製到 vault 後移走）就不重建（delivered）
+    - 改了、卡片未被人改過（指紋＝card_hash）：原編號重寫（updated_cards）
+    - 改了、卡片被人改過：不寫（conflicts），synced 不更新，之後仍回報
+    - 改了、卡片已移出：原編號重新輸出（recopy）
+    - 紀錄沒有 synced（升級前、匯入或併入的）：以目前狀態為基準，不寫卡片
+    `force` 以原編號重新輸出全部。
     """
     from . import card_numbers
 
@@ -2101,49 +2114,89 @@ def _write_profile_cards(request, profile, src, cite_key, anns, all_keys, warnin
     num_pat = re.compile(rf"^{re.escape(safe_key)}-(\d{{3,}})\.md$")
     found = {k: v for k, v in card_numbers.scan_files(card_dir.glob("*.md")).items()
              if num_pat.match(v["path"].name)}
-    _, conflicts = card_numbers.merge(reg, found)
-    if conflicts:
-        warnings.append(f"{len(conflicts)} 張輸出資料夾中的卡片編號與編號紀錄不一致（以紀錄為準）："
-                        + "；".join(conflicts[:3]))
+    _, num_conflicts = card_numbers.merge(reg, found)
+    if num_conflicts:
+        warnings.append(f"{len(num_conflicts)} 張輸出資料夾中的卡片編號與編號紀錄不一致（以紀錄為準）："
+                        + "；".join(num_conflicts[:3]))
+    # 紀錄中所有標注的所屬附件依 Zotero 現況補齊／更正（不受本次篩選影響）
+    for k, rec in reg["cards"].items():
+        att = all_keys.get(k)
+        if att is not None:
+            rec["attachment"] = att["key"]
+            if src.multi_pdf:
+                rec["pdf"] = attachment_name(att)
 
-    emit(ProgressEvent(stage="write", message=f"正在寫入 {len(anns)} 張卡片...", total=len(anns)))
+    def render(f, att, ann) -> str:
+        return card_tpl.render(
+            frontmatter=_frontmatter(_profile_card_fm(profile, f)), quote=f["text"], comment=f["comment"],
+            explanation=f["explanation"], title=f["title"], cite_key=cite_key, pdf=f["pdf"],
+            page=f["page"], open_link=open_pdf_link(att["key"], f["page"], ann["key"]),
+            index_name=index_path.stem,
+        ).strip() + "\n"
+
+    emit(ProgressEvent(stage="write", message=f"正在處理 {len(anns)} 條標注...", total=len(anns)))
     card_files: List[str] = []
     new_cards: List[str] = []
+    updated_cards: List[str] = []
+    recopy: List[str] = []
+    conflicts: List[str] = []
     created = updated = skipped = delivered = 0
     card_dir.mkdir(parents=True, exist_ok=True)
     for att, ann in anns:
         f = _card_fields(request, src, cite_key, ann, today)
         f["label"] = f["title"]
         f["pdf"] = attachment_name(att) if src.multi_pdf else None   # 各章頁碼可能都從 1 起
+        state = _zotero_state(f, ann)
         rec = reg["cards"].get(ann["key"])
         if rec is None:
             number = card_numbers.assign(reg, ann["key"], label=f["label"], quote=f["text"], page=f["page"],
-                                         comment=f["comment"], pdf=f["pdf"])
+                                         comment=f["comment"], pdf=f["pdf"], attachment=att["key"])
             path = card_dir / f"{safe_key}-{number:03d}.md"
             new_cards.append(path.stem)
+            rec = reg["cards"][ann["key"]]
         else:
             path = card_dir / f"{safe_key}-{rec['number']:03d}.md"
+            # 保留卡片原本的建立日期（重寫、重新輸出、升級基準都一樣）
+            old_created = _read_fm(path).get("created") if path.exists() else None
+            f["fm"]["created"] = str(old_created or rec.get("added") or today)
             if not request.force:
-                if path.exists():
-                    skipped += 1
-                    card_files.append(str(path.resolve()))
+                if "synced" not in rec:          # 第一次升級：以目前狀態為基準，不寫卡片
+                    rec["synced"] = state
+                    rec["card_hash"] = card_numbers.card_hash(render(f, att, ann))
+                    changed = False
                 else:
-                    delivered += 1      # 已交付（複製到 vault 後移走），不重建
-                continue
+                    changed = rec["synced"] != state
+                if not changed:
+                    if path.exists():
+                        skipped += 1
+                        card_files.append(str(path.resolve()))
+                    else:
+                        delivered += 1      # 已交付（複製到 vault 後移走），不重建
+                    continue
+                if path.exists():
+                    current = _read_keep_eol(path)[0]
+                    if card_numbers.card_hash(current) != rec.get("card_hash"):
+                        conflicts.append(path.stem)      # 人改過卡片：不覆寫，synced 不更新
+                        card_files.append(str(path.resolve()))
+                        continue
+                    updated_cards.append(path.stem)
+                else:
+                    recopy.append(path.stem)
             rec.update(label=f["label"], quote=f["text"], page=f["page"], comment=f["comment"])
             if f["pdf"]:
                 rec["pdf"] = f["pdf"]
         existed = path.exists()
-        fm = _profile_card_fm(profile, f)
-        _write_keep_eol(path, card_tpl.render(
-            frontmatter=_frontmatter(fm), quote=f["text"], comment=f["comment"], explanation=f["explanation"],
-            title=f["title"], cite_key=cite_key, pdf=f["pdf"],
-            page=f["page"], open_link=open_pdf_link(att["key"], f["page"], ann["key"]),
-            index_name=index_path.stem,
-        ).strip() + "\n")
+        text = render(f, att, ann)
+        _write_keep_eol(path, text)
+        rec["synced"], rec["card_hash"] = state, card_numbers.card_hash(text)
         card_files.append(str(path.resolve()))
-        updated, created = (updated + 1, created) if existed else (updated, created + 1)
+        if path.stem not in recopy:
+            updated, created = (updated + 1, created) if existed else (updated, created + 1)
     registry_file = card_numbers.save(reg)
+
+    if conflicts:
+        warnings.append(f"{len(conflicts)} 張卡片在 Zotero 改過、但卡片也被人改過，未覆寫（衝突）："
+                        + _numbers(conflicts) + "；請手動合併，或把卡片移出輸出資料夾後重跑以重新輸出")
 
     orphans = []
     for k, rec in sorted(reg["cards"].items(), key=lambda kv: kv[1]["number"]):
@@ -2165,20 +2218,57 @@ def _write_profile_cards(request, profile, src, cite_key, anns, all_keys, warnin
             "page": fm.get("page") or rec.get("page"),
             "comment": _comment_rest(rec.get("comment") or ""),
             "pdf": fm.get("pdf") or rec.get("pdf"),
+            "attachment": rec.get("attachment"),
         })
-    _write_main_note(profile, index_path, src, cite_key, entries, today)
+    sections = _pdf_sections(entries, src.attachments) if src.multi_pdf else []
+    ordered = [c for sec in sections for c in sec["cards"]] if sections else entries
+    for i, e in enumerate(ordered, 1):      # 清單序號依顯示順序連續（分段時跨段）
+        e["index"] = i
+    _write_main_note(profile, index_path, src, cite_key, entries, today, sections)
 
     vault = vault_name(profile)
     return ZoteroCardsResult(
         output_dir=str(index_path.parent.resolve()), index_file=str(index_path.resolve()),
         card_files=card_files, created=created, updated=updated, skipped=skipped, delivered=delivered,
-        new_cards=new_cards, cite_key=cite_key,
+        new_cards=new_cards, updated_cards=updated_cards, recopy=recopy, conflicts=conflicts,
+        cite_key=cite_key,
         zotero_item_key=src.item_key, title=src.title, orphans=orphans, warnings=warnings,
         zotero_attachment_key=src.attachment_key if src.attachment_selected else None,
         pdf_name=src.pdf_name if src.attachment_selected else None,
         profile=profile.name, staging=profile.staging, numbering_file=str(registry_file),
         open_uri=obsidian_open_uri(vault, index_path, vault_root(profile)) if vault else None,
     )
+
+
+def _numbers(names: List[str]) -> str:
+    """卡片名稱 → 編號清單（{citekey}-001 → 001）。"""
+    return "、".join(n.rsplit("-", 1)[-1] for n in names)
+
+
+def _natural_key(name: str):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
+
+
+UNMATCHED_PDF = "（未對應 PDF）"
+
+
+def _pdf_sections(entries: List[Dict[str, Any]], attachments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """書目有多個 PDF：主筆記清單依附件分段。段落依附件名稱自然排序；對不回附件的放最後（不加 PDF 標記）。"""
+    by_key = {a["key"]: a for a in attachments}
+    by_name = {attachment_name(a): a for a in attachments}
+    groups: Dict[Optional[str], List[Dict[str, Any]]] = {}
+    for e in entries:
+        att = by_key.get(e.get("attachment") or "") or by_name.get(e.get("pdf") or "")
+        groups.setdefault(att["key"] if att else None, []).append(e)
+    sections = [
+        {"key": k, "name": attachment_name(by_key[k]),
+         "marker_name": attachment_name(by_key[k]).replace('"', "&quot;"), "cards": cards}
+        for k, cards in groups.items() if k is not None
+    ]
+    sections.sort(key=lambda s: _natural_key(s["name"]))
+    if None in groups:
+        sections.append({"key": None, "name": UNMATCHED_PDF, "marker_name": None, "cards": groups[None]})
+    return sections
 
 
 def _set_fm_line(fm_text: str, key: str, value: Any) -> str:
@@ -2190,9 +2280,13 @@ def _set_fm_line(fm_text: str, key: str, value: Any) -> str:
     return fm_text.rstrip("\n") + "\n" + line
 
 
-def _write_main_note(profile, path: Path, src, cite_key: str, entries, today: str) -> None:
-    """主筆記：不存在就建立；存在（已確認有標記）則只換標記區與 card_count、updated。"""
-    block = _load_template(profile.cards_block_template).render(cards=entries).strip()
+def _write_main_note(profile, path: Path, src, cite_key: str, entries, today: str,
+                     sections: Optional[List[Dict[str, Any]]] = None) -> None:
+    """主筆記：不存在就建立；存在（已確認有標記）則只換標記區與 card_count、updated。
+
+    sections：書目有多個 PDF 時依附件分段（見 _pdf_sections）；單一 PDF 為空，清單不分段。
+    """
+    block = _load_template(profile.cards_block_template).render(cards=entries, sections=sections or []).strip()
     if not path.exists():
         fm: Dict[str, Any] = {
             "title": src.title,

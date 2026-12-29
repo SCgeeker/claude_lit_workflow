@@ -146,7 +146,10 @@ def test_harness_fake_ok(tmp_path):
     flat = out.replace("\n", "").replace(" ", "")
     assert "位置：/repo/output/zotero_cards/Guest-2025a" in flat
     assert "新卡編號：012–014、020" in flat
-    assert "只把新卡複製到vault" in flat and "只更新卡片清單區" in flat
+    assert "只把新卡、更新的卡與需重新複製的卡複製到vault" in flat and "只更新卡片清單區" in flat
+    # sync-cards-pdf-sections：隨 Zotero 更新、需重新複製、衝突
+    assert "更新1、需重新複製2、衝突1" in flat
+    assert "隨Zotero更新：003" in flat and "需重新複製：005–006" in flat and "衝突未覆寫：009" in flat
 
 
 def test_open_obsidian_ignored_for_staging(tmp_path):

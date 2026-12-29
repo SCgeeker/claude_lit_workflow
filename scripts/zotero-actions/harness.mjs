@@ -69,6 +69,8 @@ const fakeResult = notesAction
       results: [{ ok: true, item: itemKey, title: "Fake paper", created: 3, skipped: 0, delivered: 11, orphans: [],
                   output_dir: "/repo/output/zotero_cards/Guest-2025a", staging: true,
                   new_cards: ["Guest-2025a-012", "Guest-2025a-013", "Guest-2025a-014", "Guest-2025a-020"],
+                  updated_cards: ["Guest-2025a-003"], recopy: ["Guest-2025a-005", "Guest-2025a-006"],
+                  conflicts: ["Guest-2025a-009"],
                   warnings: ["1 個圖片標注（框選的圖）未轉成卡片"], open_uri: "obsidian://open?vault=PV&file=x.md" }] };
 const fake = fakeOk || fakeError || fakeStale;
 

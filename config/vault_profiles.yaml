@@ -6,6 +6,8 @@
 # 卡片檔名為 {citekey}-NNN.md（連續編號）。編號記在卡片編號紀錄（~/.claude_lit/card_numbers/{item_key}.json，
 # 不隨卡片資料夾搬走）：重跑時新畫線接在最大編號之後，既有卡片不重新編號，刪除過的編號不重用；
 # 已編號、但卡片已不在輸出資料夾（複製到 vault 後移走）的不重建，--force 才以原編號重新輸出。
+# Zotero 的註解、畫線文字、顏色或頁碼改過時：未經人改的卡片以原編號更新；人改過的列為衝突、不覆寫；
+# 已移出的重新輸出並列為需重新複製。書目有多個 PDF 時主筆記清單依 PDF 分段（claude-lit:pdf 標記）。
 # 既有卡片（如 vault 中的論文資料夾）可用 zotero-lit import-numbers DIR 匯入編號（唯讀）。
 #
 # default 保留舊行為（卡片與 {citekey}-index.md 同層），不需設定。

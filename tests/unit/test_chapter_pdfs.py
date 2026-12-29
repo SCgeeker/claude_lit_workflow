@@ -220,10 +220,74 @@ class TestCardsPerChapter:
         assert fm["zotero_annotation"] == "ANNCH01A" and fm["pdf"] == "Book 1.pdf"
         assert "，[Book 1.pdf p. 1](zotero://open-pdf/library/items/PDFCH001" in text
         main = Path(res.index_file).read_text(encoding="utf-8")
-        assert "- **PDF**: Book 1.pdf" in main
+        # sync-cards-pdf-sections：多 PDF 時清單依 PDF 分段，不再逐卡列 PDF
+        assert '<!-- claude-lit:pdf key="PDFCH001" name="Book 1.pdf" -->\n## Book 1.pdf' in main
+        assert "- **PDF**:" not in main
         # 再轉第 2 章：第 1 章的卡片不是孤兒、編號不變
         res2 = self._cards(client, "PDFCH002", tmp_path)
         assert res2.orphans == [] and res2.new_cards == ["barsalou1999perceptual-002"]
         # 選書目：轉全部，第 12 章接在後面
         res3 = self._cards(client, "ABCD1234", tmp_path)
         assert res3.new_cards == ["barsalou1999perceptual-003"] and res3.zotero_attachment_key is None
+
+
+class TestPdfSections:
+    """sync-cards-pdf-sections：多 PDF 時主筆記清單依 PDF 分段"""
+
+    def _cards(self, client, ref, base):
+        return zmod.generate_zotero_cards(
+            ZoteroCardsRequest(zotero_item=ref, output_dir=base, profile="staging", colors=["yellow"]),
+            client=client,
+        )
+
+    def test_sections_in_natural_order_with_markers(self, client, tmp_path):
+        for ref in ("PDFCH012", "PDFCH001", "PDFCH002"):      # 001=第 12 章、002=第 1 章、003=第 2 章
+            res = self._cards(client, ref, tmp_path)
+        main = Path(res.index_file).read_text(encoding="utf-8")
+        block = main[main.index("<!-- claude-lit:cards -->"):main.index("<!-- /claude-lit:cards -->")]
+        opens = [block.index(f'<!-- claude-lit:pdf key="{k}" name="{n}" -->')
+                 for k, n in (("PDFCH001", "Book 1.pdf"), ("PDFCH002", "Book 2.pdf"), ("PDFCH012", "Book 12.pdf"))]
+        assert opens == sorted(opens)
+        assert block.count("<!-- /claude-lit:pdf -->") == 3
+        # 段內：第 1 章段只有 002 卡；序號跨段連續
+        ch1 = block[opens[0]:opens[1]]
+        assert "barsalou1999perceptual-002" in ch1 and "barsalou1999perceptual-001" not in ch1
+        assert "### 1. " in ch1 and "### 2. " in block[opens[1]:opens[2]] and "### 3. " in block[opens[2]:]
+        assert "（未對應 PDF）" not in block
+        # 輸出結構不變
+        assert Path(res.index_file).name == "barsalou1999perceptual.md"
+
+    def test_legacy_registry_gets_attachment_keys(self, client, tmp_path):
+        import json
+
+        from claude_lit.api import card_numbers
+
+        self._cards(client, "ABCD1234", tmp_path)
+        reg_path = card_numbers.registry_path("ABCD1234")
+        reg = json.loads(reg_path.read_text(encoding="utf-8"))
+        for rec in reg["cards"].values():                     # 升級前的紀錄：沒有 attachment
+            for k in ("attachment", "synced", "card_hash"):
+                rec.pop(k, None)
+        reg_path.write_text(json.dumps(reg), encoding="utf-8")
+        res = self._cards(client, "PDFCH001", tmp_path)        # 只轉第 1 章
+        reg = json.loads(reg_path.read_text(encoding="utf-8"))
+        assert {k: r["attachment"] for k, r in reg["cards"].items()} == {
+            "ANNCH12A": "PDFCH012", "ANNCH01A": "PDFCH001", "ANNCH02A": "PDFCH002"}
+        main = Path(res.index_file).read_text(encoding="utf-8")
+        assert main.count("<!-- claude-lit:pdf ") == 3
+
+    def test_unmatched_records_last_without_marker(self, client, tmp_path):
+        import json
+
+        from claude_lit.api import card_numbers
+
+        self._cards(client, "PDFCH001", tmp_path)
+        reg_path = card_numbers.registry_path("ABCD1234")
+        reg = json.loads(reg_path.read_text(encoding="utf-8"))
+        reg["cards"]["GONEANN1"] = {"number": 9, "label": "舊卡", "quote": "q", "page": "1", "pdf": "Removed.pdf"}
+        reg["max_number"] = 9
+        reg_path.write_text(json.dumps(reg), encoding="utf-8")
+        res = self._cards(client, "PDFCH001", tmp_path)
+        main = Path(res.index_file).read_text(encoding="utf-8")
+        assert main.index("## （未對應 PDF）") > main.rindex("<!-- /claude-lit:pdf -->")
+        assert main.count("<!-- claude-lit:pdf ") == 1

@@ -1,14 +1,28 @@
 <!-- claude-lit:cards -->
-{% for c in cards %}
-### {{ loop.index }}. [{{ c.label }}](cards/{{ c.name }}.md)
+{% macro card(c, show_pdf) %}
+### {{ c.index }}. [{{ c.label }}](cards/{{ c.name }}.md)
 - **ID**: `{{ c.name }}`
 - **核心**: "{{ c.quote }}"
 {% if c.comment %}- **註解**: {{ c.comment | replace("\n", " ") }}
 {% endif %}
-{% if c.pdf %}- **PDF**: {{ c.pdf }}
+{% if show_pdf and c.pdf %}- **PDF**: {{ c.pdf }}
 {% endif %}
 {% if c.page %}- **頁碼**: p. {{ c.page }}
 {% endif %}
 
+{% endmacro %}
+{% if sections %}
+{% for s in sections %}
+{% if s.marker_name %}<!-- claude-lit:pdf key="{{ s.key }}" name="{{ s.marker_name }}" -->
+{% endif %}
+## {{ s.name }}
+
+{% for c in s.cards %}{{ card(c, false) }}{% endfor %}
+{% if s.marker_name %}<!-- /claude-lit:pdf -->
+
+{% endif %}
 {% endfor %}
+{% else %}
+{% for c in cards %}{{ card(c, true) }}{% endfor %}
+{% endif %}
 <!-- /claude-lit:cards -->

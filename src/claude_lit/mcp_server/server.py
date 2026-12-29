@@ -304,6 +304,9 @@ async def zotero_annotation_cards(
     （ACT 格式，由人把 new_cards 複製到 vault）；act 直接寫進 vault；未指定時沿用舊格式。
     vault profile 的卡片編號記在不隨資料夾搬走的編號紀錄：新畫線接續最大編號、刪除過的編號不重用；
     已交付（不在輸出資料夾）的卡片不重建（delivered），force=True 以原編號重新輸出。
+    Zotero 的註解、畫線文字、顏色或頁碼改過時自動處理：卡片未被人改過 → 原編號更新（updated_cards）；
+    被人改過 → 不覆寫（conflicts）；已移出輸出資料夾 → 重新輸出（recopy，需重新複製到 vault）。
+    書目有多個 PDF 時，主筆記卡片清單依 PDF 分段（<!-- claude-lit:pdf key="…" name="…" --> 標記）。
     """
     kwargs = dict(
         zotero_item=zotero_item, output_dir=output_dir, cite_key=cite_key,
