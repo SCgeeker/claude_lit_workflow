@@ -443,6 +443,28 @@ def test_other_column_body_not_taken_as_footnote(note_col):
     assert "Corresponding" in text and "Email" in text and "Body" not in text
 
 
+def test_spanning_lines_under_two_columns_not_footnote():
+    """實測（Upadhye-2025 第 2 頁）：兩欄之下還有置中頁碼與兩行跨欄文字，右欄只有幾行。"""
+    texts = [(54, 712, "5", 6), (59, 714, "The norms are available from our repository.", 9),
+             (54, 725, "They were collected online last year.", 9)]
+    texts += [(315, 711 + i * 12, "Body text of the right column goes on here.", 10) for i in range(2)]
+    texts += [(300, 738, "123", 9)]
+    texts += [(72, y, "Proceedings of the annual meeting held in a city, pages one to ten, with a licence note.", 9)
+              for y in (751, 762)]
+    page = _Page(texts, (54, 114, 709))
+    keys = zmod.footnote_char_keys(page)
+    text = "".join(c["text"] for c in page.chars if zmod._char_key(c) in keys)
+    assert text == "".join(t for _, _, t, _ in texts[:3]).replace(" ", "")
+
+
+def test_single_column_footnote_with_wide_text_fully_taken():
+    texts = [(72, 640, "1", 6), (77, 642, "A long footnote that runs across the whole width of a single column page here.", 10),
+             (72, 654, "It continues on a second line that is also wide enough to cross the middle.", 10),
+             (72, 666, "Short end.", 10)]
+    page = _Page(texts, (72, 216, 632))
+    assert len(zmod.footnote_char_keys(page)) == len({zmod._char_key(c) for c in page.chars if c["text"] != " "})
+
+
 def test_quote_not_ended_inside_eg():
     text = "Speakers prefer mass nouns for substances (e.g., water and sand) in most contexts. Another point."
     q = "Speakers prefer mass nouns for substances (e."

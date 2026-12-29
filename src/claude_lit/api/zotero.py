@@ -821,10 +821,11 @@ _FOOTNOTE_INDENT = 15         # 標號與分隔線左端的水平距離上限（
 _GUTTER_WIDTH = 8             # 欄間空白的寬度下限（pt）
 
 
-def _column_right_edge(chars: List[Dict[str, Any]], x_from: float) -> Optional[float]:
-    """分隔線以下的文字若其實分成兩欄，回傳欄間空白的位置；單欄回傳 None。
+def _column_limits(chars: List[Dict[str, Any]], x_from: float) -> Optional[Tuple[float, float]]:
+    """分隔線以下的文字若其實分成兩欄，回傳 (欄間空白的位置, 分欄到哪個高度為止)；單欄回傳 None。
 
-    雙欄首頁有時被判成單欄、整頁一區，不能把另一欄的正文當成腳註。
+    雙欄首頁有時被判成單欄、整頁一區，不能把另一欄的正文當成腳註。頁底的頁碼與跨欄文字
+    會跨過欄間，所以只看第一個跨過欄間的行以上；右側至少兩行左端對齊才算另一欄。
     """
     rows: List[List[Dict[str, Any]]] = []
     for c in sorted(chars, key=lambda c: float(c["top"])):
@@ -832,17 +833,23 @@ def _column_right_edge(chars: List[Dict[str, Any]], x_from: float) -> Optional[f
             rows[-1].append(c)
         else:
             rows.append([c])
-    spans = [[(float(c["x0"]), float(c["x1"])) for c in row] for row in rows]
-    allowed = 1 if len(rows) >= 5 else 0   # 頁底置中的頁碼可能落在欄間
+    best: Optional[Tuple[float, float]] = None
     x, right = x_from, max(float(c["x1"]) for c in chars)
     while x + _GUTTER_WIDTH < right:
         end = x + _GUTTER_WIDTH
-        crossing = sum(any(a < end and b > x for a, b in row) for row in spans)
-        beyond = sum(any(a >= end for a, _ in row) for row in spans)
-        if crossing <= allowed and beyond >= 3:
-            return x
+        stop, starts, left = float("inf"), [], 0
+        for row in rows:
+            if any(float(c["x0"]) < end and float(c["x1"]) > x for c in row):
+                stop = float(row[0]["top"])
+                break
+            beyond = [float(c["x0"]) for c in row if float(c["x0"]) >= end]
+            starts += [min(beyond)] if beyond else []
+            left += any(float(c["x1"]) <= x for c in row)
+        aligned = any(sum(abs(a - b) <= 2 for b in starts) >= 2 for a in starts)
+        if left and aligned and (best is None or stop > best[1]):
+            best = (x, stop)
         x += 2
-    return None
+    return best
 
 
 def footnote_char_keys(page, layout: Optional[PageLayout] = None) -> set:
@@ -867,9 +874,9 @@ def footnote_char_keys(page, layout: Optional[PageLayout] = None) -> set:
         below = [c for c in below if float(c["x0"]) >= x0 - 5]
         if not below:
             continue
-        edge = _column_right_edge(below, x1)
-        if edge is not None:
-            below = [c for c in below if float(c["x0"]) < edge]
+        limits = _column_limits(below, x1)
+        if limits:
+            below = [c for c in below if float(c["x0"]) < limits[0] and float(c["top"]) < limits[1] - 1]
         first_top = min(float(c["top"]) for c in below)
         size = Counter(_size_bucket(c) for c in below).most_common(1)[0][0]
         band = [c for c in below if float(c["top"]) < first_top + size]
