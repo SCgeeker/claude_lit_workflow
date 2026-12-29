@@ -818,6 +818,33 @@ _FOOTNOTE_MARK = re.compile(r"[\d*∗†‡§¶]")
 _FOOTNOTE_INDENT = 15         # 標號與分隔線左端的水平距離上限（pt）
 
 
+_GUTTER_WIDTH = 8             # 欄間空白的寬度下限（pt）
+
+
+def _column_right_edge(chars: List[Dict[str, Any]], x_from: float) -> Optional[float]:
+    """分隔線以下的文字若其實分成兩欄，回傳欄間空白的位置；單欄回傳 None。
+
+    雙欄首頁有時被判成單欄、整頁一區，不能把另一欄的正文當成腳註。
+    """
+    rows: List[List[Dict[str, Any]]] = []
+    for c in sorted(chars, key=lambda c: float(c["top"])):
+        if rows and float(c["top"]) - float(rows[-1][0]["top"]) <= 3:
+            rows[-1].append(c)
+        else:
+            rows.append([c])
+    spans = [[(float(c["x0"]), float(c["x1"])) for c in row] for row in rows]
+    allowed = 1 if len(rows) >= 5 else 0   # 頁底置中的頁碼可能落在欄間
+    x, right = x_from, max(float(c["x1"]) for c in chars)
+    while x + _GUTTER_WIDTH < right:
+        end = x + _GUTTER_WIDTH
+        crossing = sum(any(a < end and b > x for a, b in row) for row in spans)
+        beyond = sum(any(a >= end for a, _ in row) for row in spans)
+        if crossing <= allowed and beyond >= 3:
+            return x
+        x += 2
+    return None
+
+
 def footnote_char_keys(page, layout: Optional[PageLayout] = None) -> set:
     """腳註的字：短的水平分隔線以下、且以上標標號開頭的文字。
 
@@ -836,8 +863,13 @@ def footnote_char_keys(page, layout: Optional[PageLayout] = None) -> set:
         below = [c for c in page.chars if (c.get("text") or "").strip() and float(c["top"]) >= top - 1
                  and box[0] <= (float(c["x0"]) + float(c["x1"])) / 2 <= box[2]
                  and (float(c["top"]) + float(c["bottom"])) / 2 <= box[3]]
+        # 只收分隔線所在的欄：腳註與分隔線左端對齊，左邊的文字屬於另一欄
+        below = [c for c in below if float(c["x0"]) >= x0 - 5]
         if not below:
             continue
+        edge = _column_right_edge(below, x1)
+        if edge is not None:
+            below = [c for c in below if float(c["x0"]) < edge]
         first_top = min(float(c["top"]) for c in below)
         size = Counter(_size_bucket(c) for c in below).most_common(1)[0][0]
         band = [c for c in below if float(c["top"]) < first_top + size]
@@ -1203,7 +1235,10 @@ def snap_end(text: str, start: int, end: int) -> int:
     延伸範圍內找不到句尾，或會越過已移除的摘要（連續空白）時維持原樣。
     """
     span = text[start:end].rstrip()
-    if _ENDS_SENTENCE.search(span) and not (span.endswith(".") and is_abbreviation(span, len(span) - 1)):
+    # 「(e.」後面還接著「g.」：句點在字詞或句子中間，不算句尾
+    goes_on = re.match(r"[A-Za-z0-9]|\s+[a-z]", text[start + len(span):])
+    if _ENDS_SENTENCE.search(span) and not goes_on \
+            and not (span.endswith(".") and is_abbreviation(span, len(span) - 1)):
         return start + len(span)
 
     def stops(chunk: str):

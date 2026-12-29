@@ -414,6 +414,41 @@ class TestFootnotes:
         assert "We selected weakly" in text.split("Closing sentence number 0")[0]
 
 
+class _Page:
+    """只有 footnote_char_keys 需要的欄位。"""
+
+    width, height, bbox = 612, 792, (0, 0, 612, 792)
+
+    def __init__(self, texts, rule):
+        self.rects, self.chars = [], []
+        self.lines = [{"x0": rule[0], "x1": rule[1], "top": rule[2], "bottom": rule[2]}]
+        for x, top, text, size in texts:
+            for i, ch in enumerate(text):
+                self.chars.append({"x0": x + i * 5, "x1": x + i * 5 + 5, "top": top, "bottom": top + size,
+                                   "size": size, "text": ch})
+
+
+@pytest.mark.parametrize("note_col", ["left", "right"])
+def test_other_column_body_not_taken_as_footnote(note_col):
+    """實測（Rey-Mermet-2025 首頁等）：雙欄頁被判成單欄整頁一區，另一欄正文被收進腳註。"""
+    note_x, body_x = (50, 320) if note_col == "left" else (320, 50)
+    texts = [(note_x, 600, "1", 6), (note_x + 5, 602, "Corresponding author at some university.", 10),
+             (note_x, 614, "Email address is given on the page.", 10)]
+    texts += [(body_x, 596 + i * 12, "Body text continues in this other column here.", 10) for i in range(12)]
+    texts.append((300, 760, "123", 10))   # 頁碼置中，落在欄間
+    page = _Page(texts, (note_x, note_x + 60, 594))
+    keys = zmod.footnote_char_keys(page)
+    taken = [c for c in page.chars if zmod._char_key(c) in keys]
+    text = "".join(c["text"] for c in taken)
+    assert "Corresponding" in text and "Email" in text and "Body" not in text
+
+
+def test_quote_not_ended_inside_eg():
+    text = "Speakers prefer mass nouns for substances (e.g., water and sand) in most contexts. Another point."
+    q = "Speakers prefer mass nouns for substances (e."
+    assert zmod.ground_candidates([{"quote": q}], text, [(0, 1)])[0][0].quote == text[:text.index(" Another")]
+
+
 def test_quote_not_extended_across_heading():
     text = "Mass nouns were rated lower than count nouns\nGeneral Discussion\nWe found an effect. It held."
     q = "Mass nouns were rated lower than count nouns"
