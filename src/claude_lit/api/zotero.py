@@ -35,8 +35,26 @@ from claude_lit.integrations.zotero_client import (
 )
 from claude_lit.resource_loader import resolve_resource
 
+from .abstract_guide import (
+    PREFERRED,
+    ROLES,
+    SENTENCE_BREAK,
+    AbstractInfo,
+    after_heading,
+    cut_spans,
+    find_abstract,
+    is_abbreviation,
+    mask_spans,
+    parse_refs,
+    parse_section,
+    references_spans,
+    section_at,
+    section_index,
+    split_labels,
+)
 from .errors import ExtractionError, LLMGenerationError, ProviderUnavailableError, ZoteroError
 from .models import (
+    AbstractSentence,
     HighlightCandidate,
     HighlightGuideRequest,
     HighlightGuideResult,
@@ -793,6 +811,105 @@ def region_text(
     return main, aside
 
 
+_RULE_MIN_WIDTH = 30          # 腳註分隔線的寬度下限（pt）
+_RULE_MAX_SHARE = 0.5         # 與上限（相對所在區域寬度）；更寬的多為表格線
+_FOOTNOTE_TOP_SHARE = 0.35    # 分隔線須在頁面這個高度以下
+_FOOTNOTE_MARK = re.compile(r"[\d*∗†‡§¶]")
+_FOOTNOTE_INDENT = 20         # 標號與分隔線左端的水平距離上限（pt）
+
+
+_GUTTER_WIDTH = 8             # 欄間空白的寬度下限（pt）
+
+
+_LOOK_ABOVE = 60              # 往分隔線上方檢查欄邊界的高度（pt）
+
+
+def _char_rows(chars: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+    """依高度把字分成行（容許 3pt 的基線差）。"""
+    rows: List[List[Dict[str, Any]]] = []
+    for c in sorted(chars, key=lambda c: float(c["top"])):
+        if rows and float(c["top"]) - float(rows[-1][0]["top"]) <= 3:
+            rows[-1].append(c)
+        else:
+            rows.append([c])
+    return rows
+
+
+def _crosses(c: Dict[str, Any], x0: float, x1: float) -> bool:
+    return float(c["x0"]) < x1 and float(c["x1"]) > x0
+
+
+def _column_limits(chars: List[Dict[str, Any]], x_from: float) -> Optional[Tuple[float, float]]:
+    """分隔線以下的文字若其實分成兩欄，回傳 (欄間空白的位置, 分欄到哪個高度為止)；單欄回傳 None。
+
+    雙欄首頁有時被判成單欄、整頁一區，不能把另一欄的正文當成腳註。頁底的頁碼與跨欄文字
+    會跨過欄間，所以只看第一個跨過欄間的行以上；右側至少兩行左端對齊才算另一欄。
+    """
+    rows = _char_rows(chars)
+    best: Optional[Tuple[float, float]] = None
+    x, right = x_from, max(float(c["x1"]) for c in chars)
+    while x + _GUTTER_WIDTH < right:
+        end = x + _GUTTER_WIDTH
+        stop, starts, left = float("inf"), [], 0
+        for row in rows:
+            if any(_crosses(c, x, end) for c in row):
+                stop = float(row[0]["top"])
+                break
+            beyond = [float(c["x0"]) for c in row if float(c["x0"]) >= end]
+            starts += [min(beyond)] if beyond else []
+            left += any(float(c["x1"]) <= x for c in row)
+        aligned = any(sum(abs(a - b) <= 2 for b in starts) >= 2 for a in starts)
+        if left and aligned and (best is None or stop > best[1]):
+            best = (x, stop)
+        x += 2
+    return best
+
+
+def footnote_char_keys(page, layout: Optional[PageLayout] = None) -> set:
+    """腳註的字：短的水平分隔線以下、且以上標標號開頭的文字。
+
+    腳註字級與正文相同時無法用字級分辨，會插在跨頁的句子中間；移到旁文後句子才接得上。
+    """
+    keys: set = set()
+    boxes = [r.bbox for r in layout.regions] if layout and layout.regions else []
+    for rule in list(page.lines) + list(page.rects):
+        x0, x1, top, bottom = (float(rule[k]) for k in ("x0", "x1", "top", "bottom"))
+        if bottom - top > 2 or x1 - x0 < _RULE_MIN_WIDTH or top < float(page.height) * _FOOTNOTE_TOP_SHARE:
+            continue
+        center = {"x0": x0, "x1": x1, "top": top, "bottom": bottom}
+        box = next((b for b in boxes if contains_center(center, b)), tuple(float(v) for v in page.bbox))
+        if x1 - x0 > _RULE_MAX_SHARE * (box[2] - box[0]):
+            continue
+        below = [c for c in page.chars if (c.get("text") or "").strip() and float(c["top"]) >= top - 1
+                 and box[0] <= (float(c["x0"]) + float(c["x1"])) / 2 <= box[2]
+                 and (float(c["top"]) + float(c["bottom"])) / 2 <= box[3]]
+        # 腳註分隔線從欄的左緣開始，左側應是頁邊或欄間空白。表格線、圖的格線與分數線在行中間，
+        # 上方或緊接的下一行會有文字跨過這道空白。
+        edge = (x0 - _GUTTER_WIDTH, x0 - 1)
+        if any(_crosses(c, *edge) for c in page.chars
+               if (c.get("text") or "").strip() and top - _LOOK_ABOVE <= float(c["top"]) < top - 1):
+            continue
+        # 下方遇到跨過空白的行（置中頁碼、跨欄文字）就停；左邊的文字屬於另一欄
+        stop = next((float(row[0]["top"]) for row in _char_rows(below) if any(_crosses(c, *edge) for c in row)),
+                    float("inf"))
+        below = [c for c in below if float(c["x0"]) >= x0 - 1 and float(c["top"]) < stop]
+        if not below:
+            continue
+        limits = _column_limits(below, x1)
+        if limits:
+            below = [c for c in below if float(c["x0"]) < limits[0] and float(c["top"]) < limits[1] - 1]
+        if not below:
+            continue
+        first_top = min(float(c["top"]) for c in below)
+        size = Counter(_size_bucket(c) for c in below).most_common(1)[0][0]
+        band = [c for c in below if float(c["top"]) < first_top + size]
+        mark = min(band, key=lambda c: float(c["x0"]))
+        if first_top - top <= 2.5 * size and _FOOTNOTE_MARK.fullmatch(mark["text"]) \
+                and _size_bucket(mark) <= 0.85 * size and abs(float(mark["x0"]) - x0) <= _FOOTNOTE_INDENT:
+            keys.update(_char_key(c) for c in below)
+    return keys
+
+
 def _body_size(page, remove: set) -> Optional[float]:
     sizes = Counter(
         _size_bucket(c) for c in page.chars
@@ -905,8 +1022,8 @@ def _check_undecodable(text: str) -> Optional[str]:
 def extract_pdf(pdf_path: Path, max_pages: Optional[int] = None) -> ExtractedPDF:
     """逐頁抽取 PDF 文字（版面感知），回傳全文、頁碼區段表與版面警告。
 
-    全文 = 各頁正文依序相接，之後才是各頁旁文（頁首頁尾、圖表標題、小字、側邊文字）。
-    跨頁的句子因此不會被頁首或圖說切斷。頁碼區段表記錄每段文字的起點與所屬頁碼，
+    全文 = 各頁正文依序相接，之後才是各頁旁文（頁首頁尾、圖表標題、腳註、小字、側邊文字）。
+    跨頁的句子因此不會被頁首、圖說或腳註切斷。頁碼區段表記錄每段文字的起點與所屬頁碼，
     旁文雖排在全文末，仍對應回原頁；封面頁沒有文字，但不影響其他頁的頁碼。
     max_pages：只抽前幾頁（評估腳本用）。
     掃描檔（含加了 OCR 文字層者）直接報錯，不輸出品質不明的結果。
@@ -927,6 +1044,7 @@ def extract_pdf(pdf_path: Path, max_pages: Optional[int] = None) -> ExtractedPDF
             for i, p in enumerate(pages):
                 layouts.append(page_layout(p, i, n, after_cover=bool(layouts) and layouts[-1].cover))
             heads = running_heads(pages)
+            heads = [h | footnote_char_keys(p, lay) for h, p, lay in zip(heads, pages, layouts)]
             parts = [page_text(p, heads[i], layouts[i]) for i, p in enumerate(pages)]
             draft = detect_draft([page_signature(p.chars) for p in pages])
     except Exception as e:
@@ -998,6 +1116,8 @@ _FIELD_PATS = {
     # 標籤後容許最多 4 個雜字（實測出現過 原文D：、原文N:）
     "quote": re.compile(_LABEL_PREFIX + r"(?:原文|Quote)[^：:\n]{0,4}[：:]\s*(.*)$", re.IGNORECASE),
     "category": re.compile(_LABEL_PREFIX + r"(?:類型|Type|Category)\s*[：:]\s*(.*)$", re.IGNORECASE),
+    "refs": re.compile(_LABEL_PREFIX + r"(?:對應|Supports)\s*[：:]\s*(.*)$", re.IGNORECASE),
+    "section": re.compile(_LABEL_PREFIX + r"(?:段落|Section)\s*[：:]\s*(.*)$", re.IGNORECASE),
     "reason": re.compile(_LABEL_PREFIX + r"(?:理由|Reason)\s*[：:]\s*(.*)$", re.IGNORECASE),
 }
 
@@ -1008,6 +1128,21 @@ def candidate_blocks(llm_output: str) -> List[str]:
     if end:
         llm_output = llm_output[:end.start()]
     return [b for b in _CAND_SPLIT.split(llm_output)[1:] if b.strip(" \t\r\n*=")]
+
+
+_HAN = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_LINE = re.compile(r"^\s*[\"“(\[]?[A-Z][^\u4e00-\u9fff]{40,}$")
+# 「原文」後面漏了冒號、直接接西文引文；或接在上一段理由的同一行
+_BARE_QUOTE = re.compile(
+    r"(?P<pre>[^\n]{3})?原文(?:[^：:\n]{0,4}[：:])?\s*(?=[\"“(\[]?[A-Z][^\n\u4e00-\u9fff]{40})")
+
+
+def _split_inline_quotes(block: str) -> str:
+    """把漏了冒號或沒有換行的「原文」整理成獨立一行的「原文：」。"""
+    def fix(m):
+        pre = m.group("pre") or ""
+        return f"{pre}\n原文：" if pre else "原文："
+    return _BARE_QUOTE.sub(fix, block)
 
 
 def parse_highlight_candidates(llm_output: str) -> List[Dict[str, str]]:
@@ -1029,18 +1164,24 @@ def parse_highlight_candidates(llm_output: str) -> List[Dict[str, str]]:
                 "quote": quote,
                 "category": fields.get("category", "").strip().strip("[]"),
                 "reason": fields.get("reason", "").strip(),
+                **{k: fields[k].strip() for k in ("refs", "section") if k in fields},
             })
 
     for block in candidate_blocks(llm_output):
         fields: Dict[str, str] = {}
         preamble: List[str] = []
         current = None
-        for line in block.splitlines():
+        quote_first: Optional[bool] = None   # 這個區塊是否以原文起頭
+        for line in _split_inline_quotes(block).splitlines():
             matched = False
             for name, pat in _FIELD_PATS.items():
                 m = pat.match(line)
                 if m:
-                    if name in fields:  # 欄位重複 → 前一段結束
+                    if quote_first is None:
+                        quote_first = name == "quote" or bool(preamble)
+                    # 欄位重複 → 前一段結束。以原文起頭的區塊中，「原文」一定是新的一段：
+                    # 沒有原文的殘段要捨棄，不可把它的類型與理由配給下一段
+                    if name in fields or (name == "quote" and quote_first and fields):
                         emit(fields, preamble)
                         fields, preamble = {}, []
                     current = name
@@ -1049,7 +1190,11 @@ def parse_highlight_candidates(llm_output: str) -> List[Dict[str, str]]:
                     break
             if matched or not line.strip() or re.fullmatch(r"\s*[=*]+\s*", line):
                 continue  # 空行、只有等號或星號的裝飾線（如粗體分隔線殘留的 **）
-            if current:
+            if current == "reason" and _HAN.search(fields["reason"]) and _LATIN_LINE.match(line):
+                # 中文理由後面接一整行西文：漏了分隔線與標籤的下一段原文
+                emit(fields, preamble)
+                fields, preamble, current = {}, [line.strip()], None
+            elif current:
                 fields[current] = (fields[current] + " " + line.strip()).strip()
             else:
                 preamble.append(line.strip())
@@ -1058,25 +1203,6 @@ def parse_highlight_candidates(llm_output: str) -> List[Dict[str, str]]:
 
 
 _WORD_CHAR = re.compile(r"[\w’'\-]")
-# 句末：中文句末標點，或西文 .!? 後接空白、再接大寫字母或引號／括號開頭
-_SENTENCE_BREAK = re.compile(r"[。！？]\s*|[.!?]\s+(?=[\"“‘'(\[A-Z])")
-# 句點後不算句末的縮寫（不分大小寫）
-_ABBREVIATIONS = {
-    "al", "fig", "figs", "eg", "ie", "cf", "viz", "vs", "etc", "eq", "eqs", "ref", "refs",
-    "no", "vol", "pp", "p", "ch", "sec", "dr", "mr", "ms", "prof", "approx", "resp", "ca",
-}
-_TOKEN_BEFORE = re.compile(r"([A-Za-z.]+)$")
-
-
-def _is_abbreviation(text: str, dot_index: int) -> bool:
-    """dot_index 的句點是否屬於縮寫（et al.、Fig.、e.g.、i.e.、單一大寫字母縮名等）。"""
-    m = _TOKEN_BEFORE.search(text[:dot_index])
-    if not m:
-        return False
-    token = m.group(1).strip(".").replace(".", "").lower()
-    if token in _ABBREVIATIONS:
-        return True
-    return len(m.group(1).strip(".")) == 1 and m.group(1)[-1].isupper()  # 人名縮寫 J. Smith
 
 
 def snap_span(text: str, start: int, end: int) -> Tuple[int, int]:
@@ -1091,28 +1217,116 @@ def snap_span(text: str, start: int, end: int) -> Tuple[int, int]:
         end += 1
     span = text[start:end]
     limit = 0.3 * len(span)
-    for m in _SENTENCE_BREAK.finditer(span):
+    for m in SENTENCE_BREAK.finditer(span):
         if m.end() > limit:
             break
-        if span[m.start()] == "." and _is_abbreviation(span, m.start()):
+        if span[m.start()] == "." and is_abbreviation(span, m.start()):
             continue
         start += m.end()
         break
     return start, end
 
 
-def ground_candidates(
-    raw: List[Dict[str, str]], full_text: str, page_starts
-) -> Tuple[List[HighlightCandidate], int, int]:
-    """逐字比對候選段落：定位到者以原文 span 取代並標頁碼；定位不到者丟棄。
+_SENTENCE_REACH = 250   # 補齊句尾時最多往後延伸的字數
+_ENDS_SENTENCE = re.compile(r"[.!?。！？…][\"”’')\]）」]*$")
 
-    回傳 (保留候選（依原文順序）, 丟棄數, 中文無法驗證數)。
+
+_START_REACH = 150      # 補回句首時最多往前延伸的字數
+
+
+def snap_start(text: str, start: int) -> int:
+    """引文從句子中間開始（小寫開頭）時往前補到句首；附近找不到句首時維持原樣。"""
+    if not text[start:start + 1].islower():
+        return start
+    lo = max(0, start - _START_REACH)
+    before = text[lo:start + 1]
+    begin = 0 if lo == 0 else None
+    # 句末規則要求後面接大寫；引文本身是小寫開頭，句首必在更前面
+    for m in SENTENCE_BREAK.finditer(before):
+        if before[m.start()] != "." or not is_abbreviation(before, m.start()):
+            begin = m.end()
+    heading = after_heading(text, lo, start)
+    if heading > lo and (begin is None or heading - lo > begin):
+        begin = heading - lo
+    if begin is None:
+        return start
+    lead = before[begin:-1]
+    begin += len(lead) - len(lead.lstrip())
+    lead = lead.strip()
+    # 句首應為大寫；越過已移除的摘要（連續空白）時不補
+    if not lead or not lead[0].isupper() or re.search(r" {5}", lead):
+        return start
+    return lo + begin
+
+
+def snap_end(text: str, start: int, end: int) -> int:
+    """引文停在句子中間時對齊句尾：去掉結尾剛開頭的殘句，否則延伸到該句結束。
+
+    延伸範圍內找不到句尾，或會越過已移除的摘要（連續空白）時維持原樣。
     """
+    span = text[start:end].rstrip()
+    # 「(e.」後面還接著「g.」：句點在字詞或句子中間，不算句尾
+    goes_on = re.match(r"[A-Za-z0-9]|\s+[a-z]", text[start + len(span):])
+    if _ENDS_SENTENCE.search(span) and not goes_on \
+            and not (span.endswith(".") and is_abbreviation(span, len(span) - 1)):
+        return start + len(span)
+
+    def stops(chunk: str):
+        return [m for m in SENTENCE_BREAK.finditer(chunk)
+                if not (chunk[m.start()] == "." and is_abbreviation(chunk, m.start()))]
+
+    inside = stops(span)
+    if inside and len(span) - inside[-1].end() <= 0.2 * len(span):
+        return start + inside[-1].start() + 1
+    ahead = text[start:end + _SENTENCE_REACH]
+    for m in stops(ahead):
+        if m.start() >= len(span):
+            stop = start + m.start() + 1
+            crossed = after_heading(text, end, stop) > end   # 不跨越章節標題
+            return end if crossed or re.search(r" {5}", text[end:stop]) else stop
+    return end
+
+
+def strip_model_note(quote: str) -> Optional[str]:
+    """西文引文後面混進模型的中文說明（如「… -> 讀者畫線時…」）→ 只留引文；不屬此情形回傳 None。"""
+    m = _HAN.search(quote)
+    head = re.sub(r"[\s\-=–—>→:：（(「]+$", "", quote[:m.start()]) if m else ""
+    return head if len(head) >= 40 else None
+
+
+def _loose(text: str) -> str:
+    return "".join(ch for ch in text.lower() if ch.isalnum())
+
+
+def ground_candidates(
+    raw: List[Dict[str, str]], full_text: str, page_starts, abstract: Optional[AbstractInfo] = None
+) -> Tuple[List[HighlightCandidate], int, int, int]:
+    """逐字比對候選段落：定位到者以原文 span 取代並標頁碼；定位不到者丟棄。
+    參考文獻不在比對範圍內。
+
+    abstract 有定位時，摘要不在比對範圍內：內文有相同字句的候選定位到內文，只在摘要出現的丟棄。
+    回傳 (保留候選（依原文順序）, 丟棄數, 中文無法驗證數, 抄自摘要而丟棄數)。
+    """
+    abstract = abstract or AbstractInfo()
+    refs = references_spans(full_text, page_starts)
+    ref_text = _loose("".join(full_text[a:b] for a, b in refs))
+    full_text = mask_spans(full_text, [*abstract.spans, *refs])
+    sections = section_index(full_text)
+    from_abstract = 0
     kept: List[Tuple[int, HighlightCandidate]] = []
     seen = set()
     erased = flagged = 0
     for c in raw:
         g = ground_card(c["quote"], full_text)
+        if g.disposition == "quarantine" and strip_model_note(c["quote"]):
+            c = {**c, "quote": strip_model_note(c["quote"])}
+            g = ground_card(c["quote"], full_text)
+        if (g.disposition != "keep" or not abstract.located) and abstract.contains(c["quote"]):
+            from_abstract += 1
+            continue
+        if g.disposition != "keep" and ref_text and _loose(c["quote"])[:30] in ref_text:
+            erased += 1   # 參考文獻條目（含中文書目時會被當成「無法驗證」而保留）
+            continue
         if g.disposition == "erase":
             erased += 1
             continue
@@ -1122,21 +1336,74 @@ def ground_candidates(
             quote, offset, page = c["quote"], 10**9, None
         else:
             span = g.matched_span or c["quote"]
-            if g.char_offset and g.verdict not in ("EXACT", "EXACT_NOSPACE"):
-                s0, s1 = snap_span(full_text, *g.char_offset)
-                span = full_text[s0:s1]
+            if g.char_offset:
+                s0, s1 = g.char_offset
+                if g.verdict not in ("EXACT", "EXACT_NOSPACE"):
+                    s0, s1 = snap_span(full_text, s0, s1)
+                s0 = snap_start(full_text, s0)
+                span = full_text[s0:snap_end(full_text, s0, s1)]
             quote = re.sub(r"\s+", " ", span).strip()
             offset = g.char_offset[0] if g.char_offset else 10**9
             page = page_of(offset, page_starts) if g.char_offset else None
         if quote in seen:
             continue
         seen.add(quote)
+        # 章節標題認得出來時以程式判定為準，否則用模型寫的段落
+        section = (section_at(offset, sections) if page else ()) or parse_section(c.get("section", ""))
         kept.append((offset, HighlightCandidate(
             quote=quote, page=page, category=c.get("category", ""),
             reason=c.get("reason", ""), verdict=g.verdict,
+            refs=parse_refs(c.get("refs")), section="、".join(section),
         )))
     kept.sort(key=lambda t: t[0])
-    return [c for _, c in kept], erased, flagged
+    return [c for _, c in kept], erased, flagged, from_abstract
+
+
+def link_abstract(
+    cands: List[HighlightCandidate], abstract: AbstractInfo, labels: Dict[str, List[str]]
+) -> List[str]:
+    """填入摘要各句的角色，並決定每段候選所屬的角色；回傳警告。
+
+    期刊原有的標題優先於模型的標定。候選對應的摘要句有多個角色時，取優先段落與候選
+    所在段落相符的角色；都不相符時取第一個，並標示 off_section。
+    """
+    by_id = {s.id: s for s in abstract.sentences}
+    for s in abstract.sentences:
+        s.roles = s.roles or labels.get(s.id, [])
+    unlinked = 0
+    for c in cands:
+        if c.refs:
+            c.refs = [r for r in c.refs if r in by_id] or None
+        if c.refs is None:
+            unlinked += 1
+        for r in c.refs or []:
+            by_id[r].supported = True
+        roles = list(dict.fromkeys(role for r in c.refs or [] for role in by_id[r].roles))
+        if not roles:
+            continue
+        here = {x for x in c.section.split("、") if x}
+        fit = [r for r in roles if r not in PREFERRED or PREFERRED[r] & here]
+        c.role = (fit or roles)[0]
+        c.off_section = bool(here) and not fit
+    warnings = []
+    unlabeled = sum(1 for s in abstract.sentences if not s.roles)
+    if unlabeled:
+        warnings.append(f"摘要有 {unlabeled} 句沒有標定角色（模型輸出不完整）")
+    if unlinked:
+        warnings.append(f"{unlinked} 段候選沒有標明對應哪一句摘要，另列於最後")
+    return warnings
+
+
+def cap_extras(cands: List[HighlightCandidate], limit: int) -> Tuple[List[HighlightCandidate], int]:
+    """「摘要沒提到」的候選超過名額時，只留前 limit 段（依原文順序）；回傳 (候選, 捨去數)。"""
+    out, n = [], 0
+    for c in cands:
+        if c.refs == []:
+            n += 1
+            if n > limit:
+                continue
+        out.append(c)
+    return out, max(0, n - limit)
 
 
 _GUIDE_DISCLAIMER = (
@@ -1145,12 +1412,49 @@ _GUIDE_DISCLAIMER = (
 )
 
 
-def highlight_guide_markdown(title: str, cands: List[HighlightCandidate]) -> str:
+_NO_ABSTRACT_NOTE = "這份文件沒有可用的摘要，候選直接由全文挑選。"
+_UNSUPPORTED_NOTE = "這次沒有選到對應內文的摘要句，閱讀時請留意；不代表論文沒有支撐。"
+
+
+def _guide_groups(
+    cands: List[HighlightCandidate], abstract: List[AbstractSentence]
+) -> List[Tuple[str, List[HighlightCandidate]]]:
+    """依摘要角色分組；組內依摘要句順序，再依原文順序。"""
+    order = {s.id: i for i, s in enumerate(abstract)}
+    groups = []
+    for role in ROLES:
+        group = [c for c in cands if c.role == role]
+        group.sort(key=lambda c: min(order[r] for r in c.refs))
+        groups.append((role, group))
+    groups.append(("角色未標定", [c for c in cands if c.refs and not c.role]))
+    groups.append(("摘要沒提到的內容", [c for c in cands if c.refs == []]))
+    groups.append(("未標明對應", [c for c in cands if c.refs is None]))
+    return [(name, group) for name, group in groups if group]
+
+
+def _role_text(s: AbstractSentence) -> str:
+    roles = "、".join(s.roles) or "未標定"
+    return f"{roles}；原標題 {s.label}" if s.label else roles
+
+
+def _link_text(c: HighlightCandidate) -> str:
+    """候選的對應與所在段落，如「支撐 A3 · 討論（非優先段落）」。"""
+    parts = [f"支撐 {'、'.join(c.refs)}"] if c.refs else []
+    if c.section:
+        parts.append(c.section + ("（非優先段落）" if c.off_section else ""))
+    return " · ".join(parts)
+
+
+def highlight_guide_markdown(
+    title: str, cands: List[HighlightCandidate], abstract: Optional[List[AbstractSentence]] = None
+) -> str:
+    if abstract:
+        return _abstract_guide_markdown(title, cands, abstract)
     lines = [
         f"# 畫線候選：{title}",
         "",
         f"> claude-lit 生成 · {datetime.now():%Y-%m-%d}。{_GUIDE_DISCLAIMER}"
-        "頁碼為 PDF 檔案頁序，可能與期刊頁碼不同。",
+        f"頁碼為 PDF 檔案頁序，可能與期刊頁碼不同。{_NO_ABSTRACT_NOTE}",
     ]
     current_page = object()
     for c in cands:
@@ -1163,14 +1467,62 @@ def highlight_guide_markdown(title: str, cands: List[HighlightCandidate]) -> str
     return "\n".join(lines).strip() + "\n"
 
 
-def highlight_guide_html(
-    title: str, cands: List[HighlightCandidate], attachment_key: Optional[str]
+def _abstract_guide_markdown(
+    title: str, cands: List[HighlightCandidate], abstract: List[AbstractSentence]
 ) -> str:
+    lines = [
+        f"# 畫線候選：{title}",
+        "",
+        f"> claude-lit 生成 · {datetime.now():%Y-%m-%d}。{_GUIDE_DISCLAIMER}"
+        "摘要的角色標定與對應關係也未經核對。頁碼為 PDF 檔案頁序，可能與期刊頁碼不同。",
+        "",
+        "## 摘要標定",
+        "",
+    ]
+    lines += [f"- {s.id}［{_role_text(s)}］{s.text}" for s in abstract]
+    for name, group in _guide_groups(cands, abstract):
+        lines += ["", f"## {name}", ""]
+        for c in group:
+            page = f"PDF 第 {c.page} 頁" if c.page else "頁碼未定"
+            tag = f"**[{c.category}]** " if c.category else ""
+            link = f"（{_link_text(c)}）" if _link_text(c) else ""
+            reason = f" — {c.reason}" if c.reason else ""
+            lines.append(f"- {page} · {tag}“{c.quote}”{link}{reason}")
+    missing = [s for s in abstract if not s.supported]
+    if missing:
+        lines += ["", "## 沒有對應內文的摘要句", "", _UNSUPPORTED_NOTE, ""]
+        lines += [f"- {s.id}［{_role_text(s)}］{s.text}" for s in missing]
+    return "\n".join(lines).strip() + "\n"
+
+
+def highlight_guide_html(
+    title: str, cands: List[HighlightCandidate], attachment_key: Optional[str],
+    abstract: Optional[List[AbstractSentence]] = None,
+) -> str:
+    note = "摘要的角色標定與對應關係也未經核對。" if abstract else _NO_ABSTRACT_NOTE
     parts = [
         f"<h1>畫線候選：{html.escape(title)}</h1>",
-        f"<p><em>claude-lit 生成 · {datetime.now():%Y-%m-%d}。{_GUIDE_DISCLAIMER}</em></p>",
-        "<ul>",
+        f"<p><em>claude-lit 生成 · {datetime.now():%Y-%m-%d}。{_GUIDE_DISCLAIMER}{note}</em></p>",
     ]
+    if not abstract:
+        return "\n".join(parts + _candidate_list_html(cands, attachment_key))
+
+    def sentences(items: List[AbstractSentence]) -> List[str]:
+        return ["<ul>"] + [
+            f"<li><strong>{s.id}［{html.escape(_role_text(s))}］</strong>{html.escape(s.text)}</li>" for s in items
+        ] + ["</ul>"]
+
+    parts += ["<h2>摘要標定</h2>"] + sentences(abstract)
+    for name, group in _guide_groups(cands, abstract):
+        parts += [f"<h2>{name}</h2>"] + _candidate_list_html(group, attachment_key)
+    missing = [s for s in abstract if not s.supported]
+    if missing:
+        parts += ["<h2>沒有對應內文的摘要句</h2>", f"<p>{_UNSUPPORTED_NOTE}</p>"] + sentences(missing)
+    return "\n".join(parts)
+
+
+def _candidate_list_html(cands: List[HighlightCandidate], attachment_key: Optional[str]) -> List[str]:
+    parts = ["<ul>"]
     for c in cands:
         page = ""
         if c.page:
@@ -1180,19 +1532,32 @@ def highlight_guide_html(
             page += " · "
         cat = f"<strong>[{html.escape(c.category)}]</strong> " if c.category else ""
         reason = f"<br/><em>{html.escape(c.reason)}</em>" if c.reason else ""
-        parts.append(f"<li>{page}{cat}“{html.escape(c.quote)}”{reason}</li>")
+        link = f"（{html.escape(_link_text(c))}）" if _link_text(c) else ""
+        parts.append(f"<li>{page}{cat}“{html.escape(c.quote)}”{link}{reason}</li>")
     parts.append("</ul>")
-    return "\n".join(parts)
+    return parts
+
+
+def extra_limit(request: HighlightGuideRequest) -> int:
+    """保留給「摘要沒提到」內容的候選段數。"""
+    return round(request.max_candidates * request.extra_share)
 
 
 def render_highlight_prompt(
-    request: HighlightGuideRequest, content: str, title: str
+    request: HighlightGuideRequest, content: str, title: str,
+    abstract: Optional[AbstractInfo] = None,
 ) -> str:
+    abstract = abstract or AbstractInfo()
+    max_extra = extra_limit(request)
     tpl_path = resolve_resource("templates/prompts/highlight_guide_template.jinja2")
-    template = Template(tpl_path.read_text(encoding="utf-8"))
+    template = Template(tpl_path.read_text(encoding="utf-8"), trim_blocks=True)
     return template.render(
         content=content[:_GUIDE_MAX_CHARS],
         title=title,
+        abstract=abstract.sentences,
+        need_labels=any(not s.roles for s in abstract.sentences),
+        max_extra=max_extra,
+        max_main=request.max_candidates - max_extra,
         max_candidates=request.max_candidates,
         language=request.language.value,
         custom_requirements=request.custom_requirements,
@@ -1232,11 +1597,20 @@ def generate_highlight_guide(
     warnings.extend(extracted.warnings)
     if len(full_text.strip()) < 200:
         raise ExtractionError("PDF 幾乎沒有可抽取的文字", hint="可能是掃描檔；本工具只處理可直接複製文字的 PDF")
-    if len(full_text) > _GUIDE_MAX_CHARS:
+    abstract = find_abstract(
+        full_text, page_starts, src.item.get("abstractNote") if src else None,
+        whole_item=not (src and src.multi_pdf),
+    )
+    if not abstract.sentences:
+        warnings.append("找不到摘要，候選直接由全文挑選")
+    elif not abstract.located:
+        warnings.append("無法在 PDF 中定位摘要：以 Zotero 的摘要為線索，並捨棄與它字句相同的候選")
+    selectable = cut_spans(full_text, [*abstract.spans, *references_spans(full_text, page_starts)])
+    if len(selectable) > _GUIDE_MAX_CHARS:
         warnings.append(f"全文超過 {_GUIDE_MAX_CHARS} 字元，只就前段挑選候選")
 
     emit(ProgressEvent(stage="prompt", message="正在渲染提示詞..."))
-    prompt = render_highlight_prompt(request, full_text, title)
+    prompt = render_highlight_prompt(request, selectable, title, abstract)
 
     emit(ProgressEvent(stage="llm", message="正在挑選值得畫線的段落..."))
     if llm is None:
@@ -1252,6 +1626,9 @@ def generate_highlight_guide(
         ) from e
 
     emit(ProgressEvent(stage="parse", message="正在解析候選段落..."))
+    labels: Dict[str, List[str]] = {}
+    if abstract.sentences:
+        labels, llm_output = split_labels(llm_output)
     raw = parse_highlight_candidates(llm_output)
     n_blocks = len(candidate_blocks(llm_output))
     if not raw:
@@ -1273,18 +1650,31 @@ def generate_highlight_guide(
         )
 
     emit(ProgressEvent(stage="ground", message="正在逐字比對原文..."))
-    cands, erased, flagged = ground_candidates(raw, full_text, page_starts)
+    cands, erased, flagged, from_abstract = ground_candidates(raw, full_text, page_starts, abstract)
     emit(ProgressEvent(
         stage="ground",
-        message=f"{len(cands)}/{len(raw)} 段定位到原文，丟棄 {erased}",
+        message=f"{len(cands)}/{len(raw)} 段定位到原文，丟棄 {erased}"
+                + (f"，另捨棄 {from_abstract} 段摘要句" if from_abstract else ""),
         current=len(cands), total=len(raw),
     ))
     if flagged:
         warnings.append(f"{flagged} 段中文原文無法逐字驗證（多為 PDF 抽取問題），已標為頁碼未定")
+    if from_abstract:
+        warnings.append(f"捨棄 {from_abstract} 段抄自摘要的候選（摘要只當線索，候選須來自內文）")
+    if not cands and from_abstract:
+        raise LLMGenerationError(
+            "沒有可用的候選：模型只挑了摘要的句子，或其餘段落無法在原文中定位", hint="請重試或換較強的模型"
+        )
     if not cands:
         raise LLMGenerationError(
             "所有候選段落都無法在原文中定位", hint="模型可能改寫了原文；請換較強的模型重試"
         )
+
+    if abstract.sentences:
+        warnings.extend(link_abstract(cands, abstract, labels))
+        cands, over = cap_extras(cands, extra_limit(request))
+        if over:
+            warnings.append(f"摘要沒提到的候選超過名額，捨去 {over} 段（名額可用 --extra-share 調整）")
 
     emit(ProgressEvent(stage="write", message="正在寫入畫線提示..."))
     if request.output_path:
@@ -1296,13 +1686,14 @@ def generate_highlight_guide(
             name = f"{name}_{Path(src.pdf_name).stem}"
         out_path = Path("output") / "highlights" / f"{_safe_filename(name)}_{stamp}.md"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(highlight_guide_markdown(title, cands), encoding="utf-8")
+    out_path.write_text(highlight_guide_markdown(title, cands, abstract.sentences), encoding="utf-8")
 
     note_key, note_updated = None, False
     if request.zotero_note and src is not None:
         emit(ProgressEvent(stage="zotero", message="正在存成 Zotero 筆記..."))
         note_key, note_updated = upsert_generated_note(
-            client, src.item_key, highlight_guide_html(title, cands, src.attachment_key), HIGHLIGHT_GUIDE_TAG,
+            client, src.item_key,
+            highlight_guide_html(title, cands, src.attachment_key, abstract.sentences), HIGHLIGHT_GUIDE_TAG,
             attachment=src.attachment_key, multi_pdf=src.multi_pdf,
         )
 
@@ -1311,6 +1702,8 @@ def generate_highlight_guide(
         topic=title,
         candidates=cands,
         erased=erased,
+        from_abstract=from_abstract,
+        abstract=abstract.sentences,
         provider_used=used_provider,
         zotero_item_key=src.item_key if src else None,
         zotero_attachment_key=src.attachment_key if src else None,

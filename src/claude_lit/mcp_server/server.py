@@ -229,6 +229,7 @@ async def zotero_highlight_guide(
     pdf: Optional[str] = None,
     zotero_note: bool = False,
     max_candidates: int = 20,
+    extra_share: float = 0.25,
     language: str = "chinese",
     output_path: Optional[str] = None,
     custom_requirements: Optional[str] = None,
@@ -239,6 +240,8 @@ async def zotero_highlight_guide(
     """列出值得在 Zotero reader 畫線的原文段落（畫線候選提示）。
 
     zotero_item 與 pdf 擇一。每段候選都會逐字比對 PDF，定位不到即丟棄，並標上頁碼。
+    候選以摘要為線索：摘要各句標定角色後，從對應的內文段落挑選支撐它的句子，不選摘要本身。
+    extra_share 是保留給摘要沒提到的內容（定義、限制、理論對比）的名額比例。
     zotero_note=True 時存成該書目的 Zotero 子筆記，閱讀時可在 reader 側欄對照。
     """
     request = HighlightGuideRequest(
@@ -246,6 +249,7 @@ async def zotero_highlight_guide(
         pdf=pdf,
         zotero_note=zotero_note,
         max_candidates=max_candidates,
+        extra_share=extra_share,
         language=language,
         output_path=output_path,
         custom_requirements=custom_requirements,

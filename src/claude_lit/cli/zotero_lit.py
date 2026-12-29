@@ -83,6 +83,7 @@ def _highlight_request(args, item=None) -> HighlightGuideRequest:
         pdf=args.pdf,
         language=args.language,
         max_candidates=args.max,
+        extra_share=args.extra_share,
         zotero_note=args.note,
         output_path=args.output,
         custom_requirements=args.custom,
@@ -95,10 +96,15 @@ def cmd_highlights(args) -> int:
     if args.json:
         def run(item):
             r = generate_highlight_guide(_highlight_request(args, item), progress=_print_progress)
-            return {**r.model_dump(mode="json", exclude={"candidates"}), "candidate_count": len(r.candidates)}
+            return {**r.model_dump(mode="json", exclude={"candidates", "abstract"}),
+                    "candidate_count": len(r.candidates),
+                    "unsupported_count": sum(1 for s in r.abstract if not s.supported)}
         return script_io.run_json("highlights", [args.item or str(args.pdf)], run)
     result = generate_highlight_guide(_highlight_request(args, args.item), progress=_print_progress)
     print(f"\n✅ 畫線候選 {len(result.candidates)} 段（丟棄 {result.erased} 段定位不到原文的候選）")
+    if result.abstract:
+        found = sum(1 for s in result.abstract if s.supported)
+        print(f"🧭 摘要 {len(result.abstract)} 句，其中 {found} 句找到對應內文")
     print(f"📄 {result.output_file}")
     if result.zotero_note_key:
         action = "覆寫上次未編輯的筆記" if result.zotero_note_updated else "新建筆記"
@@ -245,6 +251,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_hl.add_argument("--pdf", type=Path, help="改用本機 PDF（不經 Zotero）")
     p_hl.add_argument("--note", action="store_true", help="存成該書目的 Zotero 子筆記")
     p_hl.add_argument("--max", type=int, default=20, help="最多候選段數（預設 20）")
+    p_hl.add_argument("--extra-share", type=float, default=0.25, metavar="0-1",
+                      help="保留給摘要沒提到的內容（定義、限制、理論對比）的名額比例（預設 0.25）")
     p_hl.add_argument("--language", default="chinese", choices=["chinese", "english", "bilingual"])
     p_hl.add_argument("--output", type=Path, help="Markdown 輸出路徑")
     p_hl.add_argument("--custom", help="額外挑選要求")

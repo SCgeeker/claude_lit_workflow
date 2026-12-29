@@ -183,6 +183,8 @@ class HighlightGuideRequest(BaseModel):
     zotero_item: Optional[str] = None
     language: Language = Language.chinese
     max_candidates: int = Field(20, ge=3, le=60)
+    # 候選以摘要為線索；保留給摘要沒提到的內容（定義、限制、理論對比）的名額比例
+    extra_share: float = Field(0.25, ge=0, le=1)
     zotero_note: bool = False
     output_path: Optional[Path] = None
     custom_requirements: Optional[str] = None
@@ -200,12 +202,26 @@ class HighlightGuideRequest(BaseModel):
         return self
 
 
+class AbstractSentence(BaseModel):
+    """摘要的一句：畫線候選的線索。"""
+
+    id: str               # A1、A2…
+    text: str
+    label: str = ""       # 期刊原有的標題（Background、Results…）
+    roles: List[str] = []
+    supported: bool = False   # 有候選對應到這一句
+
+
 class HighlightCandidate(BaseModel):
     quote: str            # 原文 raw span（grounding 後）
     page: Optional[int] = None
     category: str = ""
     reason: str = ""
     verdict: str = ""     # grounding verdict
+    refs: Optional[List[str]] = None   # 對應的摘要句；[] = 摘要沒提到；None = 沒有標明
+    role: str = ""                     # 所屬的摘要角色（背景／目的／方法／結果／結論…）
+    section: str = ""                  # 所在的內文段落（引言／方法／結果／討論）
+    off_section: bool = False          # 不在該角色的優先段落
 
 
 class HighlightGuideResult(BaseModel):
@@ -213,6 +229,8 @@ class HighlightGuideResult(BaseModel):
     topic: str
     candidates: List[HighlightCandidate]
     erased: int = 0       # 原文定位不到而丟棄的候選數
+    from_abstract: int = 0   # 抄自摘要而丟棄的候選數
+    abstract: List[AbstractSentence] = []   # 作為線索的摘要；空 = 沒有摘要，由全文挑選
     provider_used: str
     zotero_item_key: Optional[str] = None
     zotero_attachment_key: Optional[str] = None   # 實際處理的 PDF 附件
